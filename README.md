@@ -1,4 +1,4 @@
-<!-- README.md: kcloud operator 저장소 안내 — 지원 가속기, 빌드, 배포, CRD 목록, 개발 진입점 | 생성일: 2025-07-04 | 수정일: 2026-10-28 -->
+<!-- README.md: kcloud operator 저장소 안내 — 빠른 설치, 버전과 릴리스, 지원 가속기, 빌드, 배포, CRD 목록, 개발 진입점 | 생성일: 2025-07-04 | 수정일: 2026-11-27 -->
 <!-- cdocs-profile: blog -->
 
 # kcloud operator
@@ -41,6 +41,21 @@ helm uninstall kcloud-operator -n kcloud         # 가속기를 쓰는 Pod 가 �
 `deploy/integration/release.yaml` 의 커밋 SHA 로 고정된 `valuesURL` 을 씁니다.
 
 사전 확인부터 자원 광고 확인까지의 단계별 절차는 [deploy/helm/INSTALL.md](deploy/helm/INSTALL.md) 에 있습니다.
+
+---
+
+## 🏷️ 버전과 릴리스
+
+릴리스 번호는 차트 `version`·`appVersion`·operator 이미지 태그가 함께 쓰는 세트 번호입니다. Kubernetes 버전에 따라 두 라인으로 나뉩니다.
+
+| Kubernetes | 브랜치 | 현재 세트 | git 태그 |
+|---|---|---|---|
+| 1.31~1.34 | `main` | 차트 `0.8.4`, 이미지 `v0.8.4` | `kcloud-operator/v0.8.4` |
+| 1.26~1.30 | `release/k8s-1.28` | 차트 `0.6.3`, 이미지 `v0.6.3-k8s1.28` | `kcloud-operator/v0.6.3-k8s1.28` |
+
+[GitHub Releases](https://github.com/openkcloud/kcloud-operator/releases) 는 1.31~1.34 라인 번호로 만들고, 같은 날 발행한 1.26~1.30 라인 세트는 같은 Release 본문에 함께 적습니다. v0.1.0·v0.1.5 Release 는 openKcloud 통합 릴리스 번호를 따랐고, v0.1.5 는 차트 `npu-operator` 0.5.16 에 해당합니다.
+
+operator 가 배포하는 부속 이미지의 태그 묶음은 [kcloud-operator-images Releases](https://github.com/openkcloud/kcloud-operator-images/releases) 에, 여러 저장소를 묶은 openKcloud 통합 릴리스는 [openkcloud/openkcloud](https://github.com/openkcloud/openkcloud/releases) 에 있습니다.
 
 ---
 
