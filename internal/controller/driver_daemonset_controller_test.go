@@ -1,18 +1,20 @@
 // ============================================================
 // driver_daemonset_controller_test.go: renderDriverDaemonSet 단위 테스트
 // 상세: operator pod anti-affinity, PreStop timeout 30s,
-// TerminationGracePeriodSeconds=60s 가 DS spec 에 들어 있는지, 롤백 보류 중 이미지 유지 검증
-// 생성일: 2026-04-27 | 수정일: 2026-10-14
+// TerminationGracePeriodSeconds=60s 가 DS spec 에 들어 있는지, 롤백 보류 중 이미지 유지, 정책 env 덧붙임 검증
+// 생성일: 2026-04-27 | 수정일: 2026-11-29
 // ============================================================
 
 package controller
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -100,6 +102,56 @@ func TestRenderDriverDaemonSet_AntiAffinityWithOperator(t *testing.T) {
 	}
 	if term.LabelSelector.MatchLabels["app.kubernetes.io/component"] != "controller" {
 		t.Errorf("operator component label 미일치: %+v", term.LabelSelector.MatchLabels)
+	}
+}
+
+// TestRenderDriverDaemonSet_PolicyEnvAppended 는 정책 spec.driver.env 가 드라이버 DS 의 두 컨테이너(driver-manager·
+// driver)에 실리고 고정 변수 이름인 항목은 버려지는지 본다. driver 컨테이너는 RUN_MODE·REBOOT_STRATEGY 를 넣지
+// 않지만 그 이름도 고정이다 — RUN_MODE=job 이 들어가면 설치기가 설치 뒤 종료해 재시작을 되풀이한다.
+func TestRenderDriverDaemonSet_PolicyEnvAppended(t *testing.T) {
+	pol := renderTestPolicy("nvidia", "generic", "590.48.01")
+	pol.Spec.Driver.Env = []v1alpha1.KV{{Name: "INSTALL_OPTS", Value: "x"}, {Name: "DRIVER_VERSION", Value: "1.0.0"},
+		{Name: "RUN_MODE", Value: "job"}, {Name: "REBOOT_STRATEGY", Value: "Never"}}
+	spec := renderDriverDaemonSet(pol).Spec.Template.Spec
+	for _, c := range []corev1.Container{spec.InitContainers[0], spec.Containers[0]} {
+		got := map[string][]string{}
+		for _, e := range c.Env {
+			got[e.Name] = append(got[e.Name], e.Value)
+		}
+		if len(got["INSTALL_OPTS"]) != 1 || got["INSTALL_OPTS"][0] != "x" ||
+			len(got["DRIVER_VERSION"]) != 1 || got["DRIVER_VERSION"][0] != "590.48.01" {
+			t.Errorf("%s: INSTALL_OPTS=%v DRIVER_VERSION=%v — 정책 env 하나와 고정 버전 하나여야 한다",
+				c.Name, got["INSTALL_OPTS"], got["DRIVER_VERSION"])
+		}
+		if len(got["RUN_MODE"]) != 0 || slices.Contains(got["REBOOT_STRATEGY"], "Never") {
+			t.Errorf("%s: RUN_MODE=%v REBOOT_STRATEGY=%v — 고정 이름의 정책 항목이 들어갔다",
+				c.Name, got["RUN_MODE"], got["REBOOT_STRATEGY"])
+		}
+	}
+}
+
+// TestRenderDriverDaemonSet_FuriosaAuthOptionalForGAR 는 daemonset 모드 Warboy 도 FURIOSA_APT_REPO=gar 면
+// furiosa-auth 볼륨을 optional 로 붙이고, 미지정이면 종전처럼 Optional 미지정(필수)인지 본다.
+func TestRenderDriverDaemonSet_FuriosaAuthOptionalForGAR(t *testing.T) {
+	for _, gar := range []bool{false, true} {
+		pol := renderTestPolicy("furiosa", "warboy", "1.9.9-3")
+		if gar {
+			pol.Spec.Driver.Env = []v1alpha1.KV{{Name: "FURIOSA_APT_REPO", Value: "gar"}}
+		}
+		var src *corev1.SecretVolumeSource
+		for _, v := range renderDriverDaemonSet(pol).Spec.Template.Spec.Volumes {
+			if v.Name == "furiosa-auth" {
+				src = v.Secret
+			}
+		}
+		switch {
+		case src == nil:
+			t.Fatalf("gar=%v: furiosa-auth 볼륨이 없다", gar)
+		case gar && (src.Optional == nil || !*src.Optional):
+			t.Errorf("gar: Optional=%v, true 기대", src.Optional)
+		case !gar && src.Optional != nil:
+			t.Errorf("미지정: Optional=%v, 종전처럼 미지정 기대", src.Optional)
+		}
 	}
 }
 

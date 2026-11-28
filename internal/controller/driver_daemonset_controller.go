@@ -1,7 +1,7 @@
 // driver_daemonset_controller.go: Driver DaemonSet 컨트롤러
 // 상세: DriverInstallPolicy.spec.driver.mode="daemonset"인 정책에 대해
 //       컨테이너화 드라이버 DaemonSet을 생성/업데이트합니다.
-// 생성일: 2026-04-13 | 수정일: 2026-10-14
+// 생성일: 2026-04-13 | 수정일: 2026-11-29
 
 package controller
 
@@ -25,6 +25,7 @@ import (
 
 	npuv1alpha1 "kcloud-operator/api/v1alpha1"
 	"kcloud-operator/internal/driveradapter"
+	"kcloud-operator/internal/driverjob"
 	"kcloud-operator/internal/metrics"
 	"kcloud-operator/internal/naming"
 )
@@ -225,14 +226,14 @@ func renderDriverDaemonSet(pol *npuv1alpha1.DriverInstallPolicy) *appsv1.DaemonS
 							Image:           image,
 							ImagePullPolicy: corev1.PullIfNotPresent,
 							Command:         []string{"/usr/local/bin/driver-manager.sh"},
-							Env: []corev1.EnvVar{
+							Env: driverjob.AppendPolicyEnv([]corev1.EnvVar{
 								{Name: "DRIVER_VERSION", Value: pol.Spec.Driver.Version},
 								{Name: "REBOOT_STRATEGY", Value: pol.Spec.RebootStrategy},
 								{Name: "VENDOR", Value: pol.Spec.Vendor},
 								{Name: "ALLOW_DOWNGRADE", Value: strconv.FormatBool(pol.Spec.Driver.AllowDowngrade)},
 								{Name: "VERSION_SOURCE", Value: versionSourceOrDefault(pol.Spec.Driver.VersionSource)},
 								{Name: "SKIP_ON_PASSTHROUGH", Value: strconv.FormatBool(pol.Spec.Driver.SkipOnPassthrough)},
-							},
+							}, pol.Spec.Driver.Env),
 							SecurityContext: &corev1.SecurityContext{
 								Privileged: boolPtr(true),
 							},
@@ -262,13 +263,13 @@ func renderDriverDaemonSet(pol *npuv1alpha1.DriverInstallPolicy) *appsv1.DaemonS
 							Name:            "driver",
 							Image:           image,
 							ImagePullPolicy: corev1.PullIfNotPresent,
-							Env: []corev1.EnvVar{
+							Env: driverjob.AppendPolicyEnv([]corev1.EnvVar{
 								{Name: "DRIVER_VERSION", Value: pol.Spec.Driver.Version},
 								{Name: "VENDOR", Value: pol.Spec.Vendor},
 								{Name: "ALLOW_DOWNGRADE", Value: strconv.FormatBool(pol.Spec.Driver.AllowDowngrade)},
 								{Name: "VERSION_SOURCE", Value: versionSourceOrDefault(pol.Spec.Driver.VersionSource)},
 								{Name: "SKIP_ON_PASSTHROUGH", Value: strconv.FormatBool(pol.Spec.Driver.SkipOnPassthrough)},
-							},
+							}, pol.Spec.Driver.Env),
 							SecurityContext: &corev1.SecurityContext{
 								Privileged: boolPtr(true),
 							},
@@ -349,7 +350,8 @@ func renderDriverDaemonSet(pol *npuv1alpha1.DriverInstallPolicy) *appsv1.DaemonS
 	}
 
 	// Furiosa APT 인증 Secret 마운트 (Warboy 전용).
-	// Warboy 는 사설 archive.furiosa.ai 인증(furiosa.conf)이 필수라 secret 부재 시 fail-fast 가 맞다.
+	// Warboy 는 사설 archive.furiosa.ai 인증(furiosa.conf)이 필수라 secret 부재 시 fail-fast 가 맞다
+	// (정책이 FURIOSA_APT_REPO=gar 로 공개 GAR 저장소를 고르면 optional — driverjob.AptAuthSecretSource).
 	// 반면 RNGD 는 공개 repo 를 사용하여 entrypoint 가 /secrets 를 전혀 참조하지 않으므로, secret
 	// 오브젝트(furiosa-apt-auth)를 하드코딩 마운트하면 공개 repo 클러스터에서 secret 부재 시 파드가
 	// 스케줄되지 못한다. → RNGD 는 마운트를 부착하지 않는다.
@@ -362,7 +364,7 @@ func renderDriverDaemonSet(pol *npuv1alpha1.DriverInstallPolicy) *appsv1.DaemonS
 			corev1.Volume{
 				Name: "furiosa-auth",
 				VolumeSource: corev1.VolumeSource{
-					Secret: &corev1.SecretVolumeSource{SecretName: driveradapter.AptAuthSecretName},
+					Secret: driverjob.AptAuthSecretSource(pol),
 				},
 			},
 		)

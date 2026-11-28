@@ -2,7 +2,7 @@
 // state_machine_job.go: driver Job 모드 상태 핸들러 (Mode=job)
 // 상세: state_machine.go 의 handleUpgrading/handleValidating/handleRollback 의 Mode=job 대체
 //       경로다. DS patch 를 install Job 생성/재생성으로, Pod Ready 관찰을 Job 완료+NDR 일치로 재정의한다.
-// 생성일: 2026-07-16 | 수정일: 2026-10-28
+// 생성일: 2026-07-16 | 수정일: 2026-11-29
 // ============================================================
 
 package upgrade
@@ -33,6 +33,16 @@ import (
 // 빈 값/"daemonset" 은 기존 DS 경로(false).
 func isJobMode(policy *v1alpha1.DriverInstallPolicy) bool {
 	return policy != nil && policy.Spec.Driver.Mode == "job"
+}
+
+// liveReader 는 캐시를 거치지 않는 읽기 경로다(APIReader, 없으면 캐시 Client). install·rollback Job 의 재사용
+// 판단이 쓴다 — 방금 지운 Job(재부팅 뒤 handleRebooting 의 삭제 등)이 캐시에 진행 중으로 남아 보이면 그 Job 을
+// 재사용하고, Job 이 사라진 뒤에는 새 Job 없이 검증 시한까지 기다린다.
+func (m *UpgradeStateMachine) liveReader() client.Reader {
+	if m.APIReader != nil {
+		return m.APIReader
+	}
+	return m.Client
 }
 
 // driverNotLoaded 는 노드의 NDR 이 vendor/model 매칭 device 를 "존재하지만 driverLoaded=false"
@@ -150,7 +160,7 @@ func (m *UpgradeStateMachine) handleUpgradingJob(
 
 	jobName := naming.InstallJobName(state.Spec.Vendor, state.Spec.Model, state.Spec.NodeName)
 	var job batchv1.Job
-	err := m.Get(ctx, types.NamespacedName{Name: jobName, Namespace: driverjob.Namespace}, &job)
+	err := m.liveReader().Get(ctx, types.NamespacedName{Name: jobName, Namespace: driverjob.Namespace}, &job)
 	if apierrors.IsNotFound(err) {
 		desired := driverjob.RenderInstallJob(policy, state.Spec.NodeName, desiredImage, desiredVersion)
 		if err := m.Create(ctx, desired); err != nil && !apierrors.IsAlreadyExists(err) {
@@ -178,16 +188,17 @@ func (m *UpgradeStateMachine) handleUpgradingJob(
 	}
 
 	// 같은 목표라도 실패한 Job 은 지우고 다시 만든다. 재사용하면 새 사이클이 cordon·drain 뒤 곧바로 같은 실패로
-	// 끝난다(handleRollbackJob 이 실패한 rollback Job 에 하는 처리와 같다).
-	if jobFailed(&job) {
-		logger.Info("같은 목표의 install Job 이 실패 상태 — 삭제 후 재생성", "job", jobName)
+	// 끝난다(handleRollbackJob 이 실패한 rollback Job 에 하는 처리와 같다). 이 Upgrading 진입 전에 끝난 Job(지난
+	// 사이클·재부팅 전, finishedBeforeState)도 다시 만든다 — 재사용하면 설치 없이 검증으로 가 시한 뒤 Failed 가 된다.
+	if jobFailed(&job) || finishedBeforeState(&job, state) {
+		logger.Info("같은 목표의 install Job 이 실패했거나 이 상태 진입 전에 끝남 — 삭제 후 재생성", "job", jobName)
 		if err := m.deleteInstallJob(ctx, &job); client.IgnoreNotFound(err) != nil {
-			return false, 0, fmt.Errorf("실패한 install Job 삭제 실패: %w", err)
+			return false, 0, fmt.Errorf("잔여 install Job 삭제 실패: %w", err)
 		}
 		return true, installJobRecheckDelay, nil
 	}
 
-	// 동일 이미지 Job 이 이미 존재(요청 중복/재진입) — Validating 으로 진행.
+	// 이 Upgrading 에서 만든 같은 목표 Job(진행 중이거나 진입 뒤 완료 — 상태 저장 실패·operator 재시작 뒤 재진입)이다.
 	return m.transitionTo(state, v1alpha1.UpgradeStateValidating, "install Job 재사용", 20*time.Second)
 }
 
@@ -423,7 +434,7 @@ func (m *UpgradeStateMachine) handleRollbackJob(
 
 	jobName := naming.InstallJobName(state.Spec.Vendor, state.Spec.Model, state.Spec.NodeName)
 	var job batchv1.Job
-	getErr := m.Get(ctx, types.NamespacedName{Name: jobName, Namespace: driverjob.Namespace}, &job)
+	getErr := m.liveReader().Get(ctx, types.NamespacedName{Name: jobName, Namespace: driverjob.Namespace}, &job)
 	jobExists := getErr == nil
 	if getErr != nil && !apierrors.IsNotFound(getErr) {
 		return false, 0, fmt.Errorf("rollback: install Job 조회 실패: %w", getErr)
@@ -431,9 +442,10 @@ func (m *UpgradeStateMachine) handleRollbackJob(
 
 	if jobExists && jobTargetsInstall(&job, prevImage, prevVersion) {
 		// 이미 rollback 대상 Job 이 존재.
-		if jobFailed(&job) {
-			// rollback Job 도 실패 → 삭제해 다음 사이클에서 재시도(재생성 시 카운트).
-			logger.Info("rollback Job 실패 — 삭제 후 재시도", "job", jobName)
+		if jobFailed(&job) || finishedBeforeState(&job, state) {
+			// rollback Job 도 실패했거나 이 Rollback 진입 전에 끝난 Job(지난 롤백 시도·관리자 요청 전의 롤백) →
+			// 삭제해 다음 사이클에서 재시도(재생성 시 카운트). 끝난 Job 을 재사용하면 롤백 설치 없이 검증으로 간다.
+			logger.Info("rollback Job 실패 또는 이 상태 진입 전에 끝남 — 삭제 후 재시도", "job", jobName)
 			if err := m.deleteInstallJob(ctx, &job); client.IgnoreNotFound(err) != nil {
 				return false, 0, fmt.Errorf("실패한 rollback Job 삭제 실패: %w", err)
 			}
@@ -737,6 +749,31 @@ func jobComplete(job *batchv1.Job) bool {
 		}
 	}
 	return job.Status.Succeeded > 0
+}
+
+// finishedBeforeState 는 Job 이 DUS 가 지금 상태에 들어오기 전에 끝났는지다(완료·실패) — 지난 사이클·단계가 남긴
+// Job 이다. install·rollback·설치 전 점검 Job 은 노드 이름으로 이름이 정해지고 끝난 뒤 TTL 동안 남는다. 같은 상태
+// 안의 재진입은 Job 이 상태 진입 뒤에 만들어져(끝난 시각도 그 뒤) 걸리지 않는다. 끝난 시각을 모르면 판단하지 않는다.
+func finishedBeforeState(job *batchv1.Job, state *v1alpha1.DriverUpgradeState) bool {
+	at := jobFinishedAt(job)
+	return !at.IsZero() && at.Before(state.Status.LastTransitionTime.Time)
+}
+
+// jobFinishedAt 은 Job 이 끝난 시각이다 — 완료면 status.completionTime, 실패면 Failed 조건의 전이 시각이고 끝나지
+// 않았거나 시각을 모르면 zero 다.
+func jobFinishedAt(job *batchv1.Job) time.Time {
+	if jobComplete(job) {
+		if job.Status.CompletionTime == nil {
+			return time.Time{}
+		}
+		return job.Status.CompletionTime.Time
+	}
+	for _, c := range job.Status.Conditions {
+		if c.Type == batchv1.JobFailed && c.Status == corev1.ConditionTrue {
+			return c.LastTransitionTime.Time
+		}
+	}
+	return time.Time{}
 }
 
 // jobFailed 는 Job 이 hard failure(Failed condition, backoffLimit 소진 등)인지 반환한다.

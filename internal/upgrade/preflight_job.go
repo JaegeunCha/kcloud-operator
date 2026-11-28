@@ -3,7 +3,7 @@
 // 상세: cordon 전에 설치기 preflight.sh 를 Job 으로 돌려 hold 된 호스트 패키지가 설치를 막는지 본다.
 //       종료 코드 3(hold 충돌)만 막고, 그 밖의 실패와 유예 시간(preflightPullGrace)을 넘긴 점검 이미지
 //       pull 실패는 판정 불가로 보고 기존 경로로 넘긴다.
-// 생성일: 2026-10-27 | 수정일: 2026-10-28
+// 생성일: 2026-10-27 | 수정일: 2026-11-29
 // ============================================================
 
 package upgrade
@@ -68,9 +68,9 @@ func (m *UpgradeStateMachine) preflightInProgress(ctx context.Context, state *v1
 }
 
 // runDriverPreflight 는 설치 전 점검 Job 을 만들거나 결과를 읽는다. 결과를 읽은 뒤에는 Job 을
-// 지운다 — 남겨 두면 다음 사이클이 같은 이미지·버전의 지난 결과를 다시 읽는다. 점검 이미지를 받지
-// 못한 채 preflightPullGrace 가 지나면 시한을 기다리지 않고 Job 을 지운 뒤 판정 불가로 넘긴다.
-// 반환 문자열은 preflightBlocked 일 때의 사유다.
+// 지운다 — 남겨 두면 다음 사이클이 같은 이미지·버전의 지난 결과를 다시 읽는다. 이 PreFlight 진입 전에
+// 끝난 Job(결과를 읽기 전에 종점으로 떠난 사이클의 것)도 지우고 다시 돌린다. 점검 이미지를 받지 못한 채
+// preflightPullGrace 가 지나면 Job 을 지운 뒤 판정 불가로 넘긴다. 반환 문자열은 preflightBlocked 일 때의 사유다.
 func (m *UpgradeStateMachine) runDriverPreflight(
 	ctx context.Context,
 	state *v1alpha1.DriverUpgradeState,
@@ -92,7 +92,7 @@ func (m *UpgradeStateMachine) runDriverPreflight(
 	if err != nil {
 		return preflightRunning, "", fmt.Errorf("설치 전 점검 Job 조회 실패: %w", err)
 	}
-	if !jobTargetsInstall(&job, image, version) {
+	if !jobTargetsInstall(&job, image, version) || finishedBeforeState(&job, state) {
 		if err := m.deleteInstallJob(ctx, &job); client.IgnoreNotFound(err) != nil {
 			return preflightRunning, "", fmt.Errorf("지난 설치 전 점검 Job 삭제 실패: %w", err)
 		}

@@ -2,7 +2,7 @@
 // driverinstallpolicy_types.go: DriverInstallPolicy CRD 타입
 // 상세: 벤더 하나의 드라이버를 어떤 이미지·버전·방식으로 깔지 선언한다.
 // 노드별 전이는 DriverUpgradeState 가 맡고 이 타입은 그 전이가 따를 정책이다.
-// 생성일: 2026-04-10 | 수정일: 2026-10-27
+// 생성일: 2026-04-10 | 수정일: 2026-11-29
 // ============================================================
 package v1alpha1
 
@@ -200,7 +200,10 @@ type DriverSpec struct {
 	// +kubebuilder:default=daemonset
 	Mode string `json:"mode,omitempty"`
 
-	// (선택) 인스톨러 환경변수
+	// Env 는 설치기 컨테이너에 더할 환경변수입니다(install·rollback·설치 전 점검 Job, daemonset 모드의 드라이버
+	// 컨테이너). operator 가 정하는 고정 변수 뒤에 붙습니다. 고정 변수 이름(RUN_MODE·DRIVER_VERSION·REBOOT_STRATEGY·
+	// VENDOR·ALLOW_DOWNGRADE·VERSION_SOURCE·SKIP_ON_PASSTHROUGH)인 항목은 어느 컨테이너에서나 무시합니다 — 그 값은
+	// 정책의 다른 필드로 정합니다.
 	Env []KV `json:"env,omitempty"`
 
 	// AllowDowngrade 는 호스트에 이미 설치된 드라이버가 desired 보다 상위 버전일 때
@@ -276,6 +279,9 @@ type JobOverrides struct {
 
 // KV는 단순 키-값 환경변수 표현입니다.
 type KV struct {
+	// Name 은 환경변수 이름입니다(영문자·숫자와 - . _ 만 쓰고 숫자로 시작할 수 없음).
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:Pattern=`^[-._a-zA-Z][-._a-zA-Z0-9]*$`
 	Name  string `json:"name"`
 	Value string `json:"value,omitempty"`
 }

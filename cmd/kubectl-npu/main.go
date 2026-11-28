@@ -2,13 +2,14 @@
 // 상세: kubectl npu status[--json]/driver-version/upgrade/toggle/describe 등을 제공한다.
 // 조회·제어는 pkg/npuctl(kcloud-operator 모듈, replace 로 로컬 참조)에 위임하고, 이
 // 파일은 CLI 인자 파싱과 사람용/JSON 출력 서식만 맡는다.
-// 생성일: 2026-03-25 | 수정일: 2026-10-28
+// 생성일: 2026-03-25 | 수정일: 2026-11-29
 package main
 
 import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -148,8 +149,9 @@ Usage:
   kubectl npu status                              노드×벤더 집약 상태(텍스트) 출력
   kubectl npu status --json                       위와 동일한 내용을 JSON으로 출력(관리툴 소비용)
   kubectl npu driver-version                       노드별 설치된 드라이버 버전 표
-  kubectl npu upgrade <vendor> --version VER [--model M] [--force] [--auto] [--yes]
+  kubectl npu upgrade <vendor> --version VER [--model M] [--force] [--auto] [--yes] [--allow-unverified]
                                                     DriverInstallPolicy.spec.driver.version patch
+                                                    (verifiedVersions 밖 버전은 --allow-unverified 없이 거부)
   kubectl npu toggle <vendor> --enabled true|false [--yes]
                                                     NPUClusterPolicy.spec.<vendor>.enabled patch
   kubectl npu policy create|delete                 AcceleratorPartitionPolicy 정책 생성·삭제
@@ -302,7 +304,7 @@ func printStatusText(status *npuctl.ClusterStatus) {
 		}
 	}
 	printTable([]string{"NODE", "VENDOR", "MODEL", "STATE", "CURRENT", "DESIRED"}, upRows)
-	printFailedDetails(failedUpgradeLines(status))
+	printStoppedDetails(stoppedUpgradeLines(status))
 }
 
 // vendorConditionLine 은 NPUClusterPolicy 절의 벤더 조건 한 줄이다. kind 는 조건의 종류다 —
@@ -385,16 +387,18 @@ func cmdDriverVersion() {
 }
 
 // upgradeArgs 는 `kubectl npu upgrade` 의 인자다. --force 는 확인 생략이 아니라 drain 강제
-// (upgradePolicy.forceUpgrade)다 — 확인 생략은 --yes(-y) 로 따로 받는다.
+// (upgradePolicy.forceUpgrade)다 — 확인 생략은 --yes(-y) 로 따로 받는다. verifiedVersions 밖 버전의
+// patch 는 --allow-unverified 로만 받는다(--force 와 뜻을 섞지 않는다).
 type upgradeArgs struct {
 	vendor, version, model string
 	force, auto, yes       bool
+	allowUnverified        bool
 }
 
 func parseUpgradeArgs(args []string) (upgradeArgs, error) {
 	if len(args) < 1 {
 		return upgradeArgs{}, fmt.Errorf("usage: kubectl npu upgrade <vendor> --version <ver> " +
-			"[--model <model>] [--force] [--auto] [--yes]")
+			"[--model <model>] [--force] [--auto] [--yes] [--allow-unverified]")
 	}
 	p := upgradeArgs{vendor: args[0]}
 	for i := 1; i < len(args); i++ {
@@ -415,6 +419,8 @@ func parseUpgradeArgs(args []string) (upgradeArgs, error) {
 			p.auto = true
 		case "--yes", "-y":
 			p.yes = true
+		case "--allow-unverified":
+			p.allowUnverified = true
 		}
 	}
 	if p.version == "" {
@@ -459,22 +465,26 @@ func cmdUpgrade(args []string) {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
 	}
-	opts := npuctl.UpgradeOptions{Model: parsed.model, Force: parsed.force, Auto: parsed.auto}
+	opts := npuctl.UpgradeOptions{Model: parsed.model, Force: parsed.force, Auto: parsed.auto,
+		AllowUnverified: parsed.allowUnverified}
 	c := newClientOrExit()
 	ctx := context.Background()
 	if !parsed.yes {
 		preview, err := c.PreviewVendorUpgrade(ctx, parsed.vendor, parsed.version, opts)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
+			exitUpgradeError(parsed, err)
 		}
 		if preview.NoChange {
 			fmt.Println("Version already set. No change needed.")
 			return
 		}
+		effect := "설치·재부팅으로 이어질 수 있음"
+		if preview.Unverified {
+			effect = "verifiedVersions 밖 — 목록에 넣기 전까지 업그레이드 사이클을 열지 않음"
+		}
 		fmt.Fprintf(os.Stderr,
-			"DriverInstallPolicy %s 의 드라이버 버전을 %s → %s 로 바꿉니다(설치·재부팅으로 이어질 수 있음). 계속하시겠습니까? [y/N]: ",
-			preview.PolicyName, dashIfEmpty(preview.PreviousVersion), preview.NewVersion)
+			"DriverInstallPolicy %s 의 드라이버 버전을 %s → %s 로 바꿉니다(%s). 계속하시겠습니까? [y/N]: ",
+			preview.PolicyName, dashIfEmpty(preview.PreviousVersion), preview.NewVersion, effect)
 	}
 	ok, msg := confirmAction(os.Stdin, parsed.yes, "--yes")
 	if !ok {
@@ -483,8 +493,7 @@ func cmdUpgrade(args []string) {
 	}
 	result, err := c.UpgradeVendor(ctx, parsed.vendor, parsed.version, opts)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
+		exitUpgradeError(parsed, err)
 	}
 	fmt.Printf("Vendor:          %s\n", result.Vendor)
 	fmt.Printf("Policy:          %s\n", result.PolicyName)
@@ -495,11 +504,42 @@ func cmdUpgrade(args []string) {
 		return
 	}
 	fmt.Printf("✓ DriverInstallPolicy %q patched: %s → %s\n", result.PolicyName, result.PreviousVersion, result.NewVersion)
+	if result.Unverified {
+		fmt.Printf("! %s 는 verifiedVersions 밖이다 — 목록에 넣기 전까지 노드의 DriverUpgradeState 는 UnverifiedVersion 에 머문다\n",
+			result.NewVersion)
+	}
 	fmt.Println()
 	fmt.Println("Monitor progress:")
 	fmt.Println("  kubectl get pods -n kube-system | grep npu-op-installer")
 	fmt.Println("  kubectl get events --field-selector reason=UpgradeStarted")
 	fmt.Println("  kubectl npu driver-version")
+}
+
+// unverifiedUpgradeHelp 는 verifiedVersions 밖 버전 거절의 안내문이다 — 허용 목록과 진행 방법 세 가지. 정책에
+// model 이 있으면 다시 실행할 명령에 --model 을 넣는다(furiosa 처럼 같은 벤더 정책이 둘이면 없을 때 고르지 못한다).
+func unverifiedUpgradeHelp(p upgradeArgs, uv *npuctl.UnverifiedVersionError) string {
+	target := p.vendor
+	if uv.Model != "" {
+		target += " --model " + uv.Model
+	}
+	return fmt.Sprintf("Error: 버전 %s 는 DriverInstallPolicy %s 의 verifiedVersions 에 없어 patch 하지 않았습니다.\n"+
+		"허용된 버전: %s\n"+
+		"진행 방법:\n"+
+		"  - 목록 안 버전으로 다시 실행: kubectl npu upgrade %s --version <허용된 버전>\n"+
+		"  - 정책의 verifiedVersions(helm 값)에 %s 를 추가한 뒤 다시 실행\n"+
+		"  - 목록 밖 버전을 의도했다면 --allow-unverified 로 patch(목록에 넣기 전까지 노드는 UnverifiedVersion 에 머문다)\n",
+		uv.Version, uv.Policy, strings.Join(uv.Verified, ", "), target, uv.Version)
+}
+
+// exitUpgradeError 는 upgrade 의 미리보기·patch 오류를 표준 오류에 쓰고 종료 코드 1 로 끝낸다.
+func exitUpgradeError(p upgradeArgs, err error) {
+	var uv *npuctl.UnverifiedVersionError
+	if errors.As(err, &uv) {
+		fmt.Fprint(os.Stderr, unverifiedUpgradeHelp(p, uv))
+	} else {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+	}
+	os.Exit(1)
 }
 
 func cmdToggle(args []string) {
@@ -1091,33 +1131,34 @@ func cmdDriverStatus() {
 	printDriverStatusText(status)
 }
 
-// failedUpgradeLines 는 Failed 인 업그레이드 행의 사유를 "  <노드>/<벤더>: <메시지>" 줄로 낸다(사유가 빈 행은 뺀다).
-func failedUpgradeLines(status *npuctl.ClusterStatus) []string {
+// stoppedUpgradeLines 는 Failed 와 보고 전용 종점(v1alpha1.ReportOnlyState)인 업그레이드 행의 사유를
+// "  <노드>/<벤더> <상태>: <메시지>" 줄로 낸다(사유가 빈 행은 뺀다). 멈춘 원인(커널·허용 목록·조치 등)은 message 에만 있다.
+func stoppedUpgradeLines(status *npuctl.ClusterStatus) []string {
 	var lines []string
 	for _, n := range status.Nodes {
 		for _, u := range n.Upgrades {
-			if u.State == npuv1alpha1.UpgradeStateFailed && u.Message != "" {
-				lines = append(lines, fmt.Sprintf("  %s/%s: %s", n.Name, u.Vendor, u.Message))
+			if (u.State == npuv1alpha1.UpgradeStateFailed || npuv1alpha1.ReportOnlyState(u.State)) && u.Message != "" {
+				lines = append(lines, fmt.Sprintf("  %s/%s %s: %s", n.Name, u.Vendor, u.State, u.Message))
 			}
 		}
 	}
 	return lines
 }
 
-// printFailedDetails 는 표 아래에 "Failed 상세" 절을 덧붙인다. 줄이 없으면 아무것도 쓰지 않는다.
-func printFailedDetails(lines []string) {
+// printStoppedDetails 는 표 아래에 "멈춘 이유" 절을 덧붙인다. 줄이 없으면 아무것도 쓰지 않는다.
+func printStoppedDetails(lines []string) {
 	if len(lines) == 0 {
 		return
 	}
 	fmt.Println()
-	fmt.Println("Failed 상세:")
+	fmt.Println("멈춘 이유:")
 	for _, l := range lines {
 		fmt.Println(l)
 	}
 }
 
-// printDriverStatusText 는 ClusterStatus.Nodes[].Upgrades 를 노드×벤더 한 행으로 내고, Failed 인 행의
-// 사유를 표 아래 "Failed 상세" 절에 한 줄씩 덧붙인다(사유가 길어 표 열로 두지 않는다).
+// printDriverStatusText 는 ClusterStatus.Nodes[].Upgrades 를 노드×벤더 한 행으로 내고, Failed·보고 전용 종점인
+// 행의 사유를 표 아래 "멈춘 이유" 절에 한 줄씩 덧붙인다(사유가 길어 표 열로 두지 않는다).
 func printDriverStatusText(status *npuctl.ClusterStatus) {
 	var rows [][]string
 	for _, n := range status.Nodes {
@@ -1129,7 +1170,7 @@ func printDriverStatusText(status *npuctl.ClusterStatus) {
 		}
 	}
 	printTable([]string{"NODE", "VENDOR", "MODEL", "STATE", "CURRENT", "DESIRED"}, rows)
-	printFailedDetails(failedUpgradeLines(status))
+	printStoppedDetails(stoppedUpgradeLines(status))
 }
 
 // driverRollbackArgs 는 "driver rollback" 인자 파싱 결과다.
@@ -1702,8 +1743,8 @@ func cmdSharingApply(args []string) {
 
 // diagnoseRow 는 diagnose 표의 한 행이다 — 이미 다른 명령이 읽는 값 중 정상이 아닌
 // 것만 모은다. 새 판정 기준을 두지 않는다: health 는 npuctl.HealthStateHealthy 가
-// 아닌 값(internal/health.StateHealthy 를 pkg/npuctl 이 중개), upgrade 는 Failed·HostAhead·
-// UnverifiedVersion 상수와 DUS 의 rolledBackVersion, allocation 은 AmbiguousProductNodes,
+// 아닌 값(internal/health.StateHealthy 를 pkg/npuctl 이 중개), upgrade 는 Failed 와 보고 전용 종점
+// (v1alpha1.ReportOnlyState), DUS 의 rolledBackVersion, allocation 은 AmbiguousProductNodes,
 // capability 는 npuctl.VerificationDegraded 상수를 그대로 쓴다.
 type diagnoseRow struct {
 	category string
@@ -1743,11 +1784,10 @@ func buildDiagnoseRows(
 		for _, n := range status.Nodes {
 			for _, u := range n.Upgrades {
 				switch {
-				case u.State == npuv1alpha1.UpgradeStateFailed || u.State == npuv1alpha1.UpgradeStateHostAhead ||
-					u.State == npuv1alpha1.UpgradeStateUnverifiedVersion:
+				case u.State == npuv1alpha1.UpgradeStateFailed || npuv1alpha1.ReportOnlyState(u.State):
 					detail := fmt.Sprintf("state=%s current=%s desired=%s", u.State,
 						dashIfEmpty(u.CurrentVersion), dashIfEmpty(u.DesiredVersion))
-					if u.State == npuv1alpha1.UpgradeStateFailed && u.Message != "" {
+					if u.Message != "" {
 						detail += " — " + u.Message
 					}
 					rows = append(rows, diagnoseRow{category: "upgrade", node: n.Name, vendor: u.Vendor, detail: detail})

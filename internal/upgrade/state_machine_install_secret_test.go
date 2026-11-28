@@ -3,8 +3,8 @@
 // 상세: Warboy 설치 파드가 마운트할 furiosa-apt-auth 가 없을 때 Warboy DUS 가 슬롯을 잡지 않고 Idle
 //       에서 기다리는지, 같은 노드의 NVIDIA DUS 가 슬롯을 받는지, 기다리는 동안 바뀐 정책이 반영되는지,
 //       Secret 을 만든 뒤 대기 사유가 슬롯을 쥔 DUS 로 바뀌는지, 확인 경로(APIReader)·권한 없음·API 오류·
-//       목록 순서를 fake client 로 본다.
-// 생성일: 2026-10-22 | 수정일: 2026-10-22
+//       목록 순서, 공개 GAR 저장소(FURIOSA_APT_REPO=gar) 정책의 대기 생략을 fake client 로 본다.
+// 생성일: 2026-10-22 | 수정일: 2026-11-29
 // ============================================================
 
 package upgrade
@@ -28,6 +28,7 @@ import (
 
 	v1alpha1 "kcloud-operator/api/v1alpha1"
 	"kcloud-operator/internal/driveradapter"
+	"kcloud-operator/internal/driverjob"
 	"kcloud-operator/internal/naming"
 )
 
@@ -257,6 +258,32 @@ func TestInstallSecretCheck(t *testing.T) {
 				t.Fatalf("Warboy 가 %s(err %v)다, %s 를 기대했다(%q)", warboy.Status.State, err, tc.want, warboy.Status.Message)
 			}
 		})
+	}
+}
+
+// TestInstallSecretNotRequiredForGAR 는 Warboy 정책이 FURIOSA_APT_REPO=gar(공개 GAR 저장소)를 고르면 Secret 이
+// 없어도 기다리지 않고 슬롯을 받는지 본다 — 설치 파드는 Secret 볼륨을 optional 로 붙여 그대로 뜬다. archive 는
+// 종전대로 Idle 에서 기다린다.
+// 깨는 뮤테이션: missingInstallSecret 의 AptAuthSecretOptional 확인을 빼면 gar 도 Idle 에서 기다린다.
+func TestInstallSecretNotRequiredForGAR(t *testing.T) {
+	for _, c := range []struct {
+		repo, want  string
+		wantWarning bool
+	}{
+		{"gar", v1alpha1.UpgradeStatePreFlight, false},
+		{"archive", v1alpha1.UpgradeStateIdle, true},
+	} {
+		warboy, wPol := makeRequiredDUSFor("w1", "furiosa", "warboy"), makeSlotDIP("furiosa", "warboy", 1)
+		wPol.Spec.Driver.Env = []v1alpha1.KV{{Name: driverjob.FuriosaAptRepoEnv, Value: c.repo}}
+		m := newSecretGateSM(newFakeClient(nil), newFakeClient(nil, warboy, wPol))
+
+		step(t, m, warboy, wPol)
+		if warboy.Status.State != c.want {
+			t.Errorf("%s: Secret 없이 %s(%q), %s 기대", c.repo, warboy.Status.State, warboy.Status.Message, c.want)
+		}
+		if got := hasEvent(drainEvents(m), "InstallSecretMissing"); got != c.wantWarning {
+			t.Errorf("%s: InstallSecretMissing 경고=%v, %v 기대", c.repo, got, c.wantWarning)
+		}
 	}
 }
 

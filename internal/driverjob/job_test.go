@@ -2,13 +2,15 @@
 // job_test.go: install Job 빌더 단위 테스트
 // 상세: privileged/hostPID/OnFailure/ttl/backoff/RUN_MODE env/nodeName 고정,
 //       PreStop·probe 제거(완료 시 rmmod 참사 방지), Furiosa secret,
-//       imagePullSecrets, JobOverrides override, ownerReference(DIP) 검증.
-// 생성일: 2026-07-16 | 수정일: 2026-10-11
+//       imagePullSecrets, JobOverrides override, ownerReference(DIP), 정책 env 덧붙임, 공개 GAR 저장소의
+//       optional Secret 검증.
+// 생성일: 2026-07-16 | 수정일: 2026-11-29
 // ============================================================
 
 package driverjob
 
 import (
+	"slices"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -164,6 +166,43 @@ func TestRenderInstallJob_FuriosaSecret(t *testing.T) {
 	}
 }
 
+// TestRenderInstallJob_FuriosaSecretOptionalForGAR 는 Warboy 정책이 FURIOSA_APT_REPO=gar(공개 GAR 저장소)를
+// 고르면 furiosa-auth 볼륨이 optional 로 붙고(있으면 마운트, 없어도 파드가 뜬다) 마운트는 남는지, 미지정·archive 는
+// 종전처럼 Optional 미지정(필수)인지 본다. 같은 이름이 여럿이면 컨테이너처럼 마지막 값을 따른다.
+func TestRenderInstallJob_FuriosaSecretOptionalForGAR(t *testing.T) {
+	gar, archive := npuv1alpha1.KV{Name: FuriosaAptRepoEnv, Value: "gar"}, npuv1alpha1.KV{Name: FuriosaAptRepoEnv, Value: "archive"}
+	for _, c := range []struct {
+		name     string
+		env      []npuv1alpha1.KV
+		optional bool
+	}{
+		{"미지정", nil, false},
+		{"archive", []npuv1alpha1.KV{archive}, false},
+		{"gar", []npuv1alpha1.KV{gar}, true},
+		{"gar 뒤 archive", []npuv1alpha1.KV{gar, archive}, false},
+	} {
+		pol := basePolicy()
+		pol.Spec.Vendor, pol.Spec.Model = tFuriosa, "warboy"
+		pol.Spec.Driver.Env = c.env
+		spec := RenderInstallJob(pol, "worker1", "img:tag", "1.9.9-3").Spec.Template.Spec
+		var src *corev1.SecretVolumeSource
+		for _, v := range spec.Volumes {
+			if v.Name == tFuriosaAuth {
+				src = v.Secret
+			}
+		}
+		if src == nil || src.SecretName != driveradapter.AptAuthSecretName {
+			t.Fatalf("%s: furiosa-auth Secret 볼륨이 없다", c.name)
+		}
+		if got := src.Optional != nil && *src.Optional; got != c.optional || (!c.optional && src.Optional != nil) {
+			t.Errorf("%s: Optional=%v, optional=%v 기대(필수면 종전처럼 미지정)", c.name, src.Optional, c.optional)
+		}
+		if !slices.ContainsFunc(spec.Containers[0].VolumeMounts, func(m corev1.VolumeMount) bool { return m.Name == tFuriosaAuth }) {
+			t.Errorf("%s: /secrets 마운트가 없다 — optional 이어도 Secret 이 있으면 마운트해야 한다", c.name)
+		}
+	}
+}
+
 func TestRenderInstallJob_NoFuriosaSecretForNvidia(t *testing.T) {
 	pol := basePolicy()
 	pol.Spec.Vendor = tNvidia
@@ -263,5 +302,45 @@ func TestRenderInstallJob_OwnerIsDIP(t *testing.T) {
 	ref := job.OwnerReferences[0]
 	if ref.Kind != "DriverInstallPolicy" || ref.Name != "my-dip" || string(ref.UID) != "uid-123" {
 		t.Errorf("ownerReference 불일치: %+v", ref)
+	}
+}
+
+// envValues 는 컨테이너 env 를 이름별 값 목록으로 모은다(같은 이름이 두 번 나오면 둘 다 남는다).
+func envValues(env []corev1.EnvVar) map[string][]string {
+	out := map[string][]string{}
+	for _, e := range env {
+		out[e.Name] = append(out[e.Name], e.Value)
+	}
+	return out
+}
+
+// TestRenderJobs_PolicyEnvAppended 는 정책 spec.driver.env 가 install·rollback·설치 전 점검 Job 에 실리고, 고정
+// 변수(RUN_MODE·DRIVER_VERSION·VENDOR)와 이름이 같은 항목은 버려지는지 본다. 고정 변수를 덮으면 설치 대상이
+// 바뀌고 상태 기계가 Job 에서 읽는 DRIVER_VERSION 이 어긋난다.
+func TestRenderJobs_PolicyEnvAppended(t *testing.T) {
+	pol := basePolicy()
+	pol.Spec.Vendor = tNvidia
+	pol.Spec.Driver.Env = []npuv1alpha1.KV{
+		{Name: "NVIDIA_INSTALL_OPTS", Value: "--no-dkms"},
+		{Name: "DRIVER_VERSION", Value: "1.0.0"},
+		{Name: "RUN_MODE", Value: "daemon"},
+		{Name: "VENDOR", Value: "other"},
+	}
+	for name, env := range map[string][]corev1.EnvVar{
+		"install":   RenderInstallJob(pol, "worker1", "reg/nvidia:580.126.09-v16", "580.126.09").Spec.Template.Spec.Containers[0].Env,
+		"rollback":  RenderRollbackJob(pol, "worker1", "reg/nvidia:580.126.09-v16", "580.126.09").Spec.Template.Spec.Containers[0].Env,
+		"preflight": RenderPreflightJob(pol, "worker1", "reg/nvidia:580.126.09-v16", "580.126.09").Spec.Template.Spec.Containers[0].Env,
+	} {
+		got := envValues(env)
+		for key, want := range map[string]string{
+			"NVIDIA_INSTALL_OPTS": "--no-dkms", "DRIVER_VERSION": "580.126.09", "RUN_MODE": "job", "VENDOR": tNvidia,
+		} {
+			if len(got[key]) != 1 || got[key][0] != want {
+				t.Errorf("%s: %s=%v, want [%s] 하나", name, key, got[key], want)
+			}
+		}
+		if env[len(env)-1].Name != "NVIDIA_INSTALL_OPTS" {
+			t.Errorf("%s: 정책 env 가 고정 env 뒤에 붙지 않음: %v", name, env)
+		}
 	}
 }

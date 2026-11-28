@@ -2,7 +2,7 @@
 // server.go: 관리 REST API 서버
 // 상세: operator pod 내 별도 HTTPS listener(:9444). pkg/npuctl 를 감싸 read·control 을 낸다 —
 //       control 은 CR patch 로 귀결한다(1단계 계약 유지). 인증=TokenReview, 인가=SAR.
-// 생성일: 2026-07-20 | 수정일: 2026-10-11
+// 생성일: 2026-07-20 | 수정일: 2026-11-29
 // ============================================================
 
 package apiserver
@@ -447,7 +447,7 @@ func (s *Server) handleUpgrade(w http.ResponseWriter, r *http.Request) {
 	result, err := s.Ctl.UpgradeVendor(r.Context(), vendor, req.Version,
 		npuctl.UpgradeOptions{Model: req.Model, Auto: req.Auto, Force: req.Force})
 	if err != nil {
-		// UpgradeVendor 오류는 대부분 입력 오류(미매칭 vendor/model, 빈 version)이므로 400.
+		// UpgradeVendor 오류는 대부분 입력 오류(미매칭 vendor/model, 빈 version, verifiedVersions 밖 version)이므로 400.
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}

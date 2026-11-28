@@ -2,7 +2,7 @@
 // driver_upgrade_controller_test.go: DriverUpgradeReconciler 단위 테스트
 // 상세: ensureUpgradeStates()의 currentVersion 동기화 및 findPolicy fallback 로직 검증
 //       fake client 기반 — envtest 불필요
-// 생성일: 2026-04-21 | 수정일: 2026-10-28
+// 생성일: 2026-04-21 | 수정일: 2026-11-29
 // ============================================================
 
 package controller
@@ -660,6 +660,8 @@ func TestReconcile_DeferRemovesLabelInClosedStates(t *testing.T) {
 	}{
 		{v1alpha1.UpgradeStateHostAhead, false},
 		{v1alpha1.UpgradeStateUnverifiedVersion, false},
+		{v1alpha1.UpgradeStateKernelNotAllowed, false},
+		{v1alpha1.UpgradeStatePassthroughReserved, false},
 		{v1alpha1.UpgradeStateDraining, true},
 	} {
 		t.Run(tc.state, func(t *testing.T) {
@@ -779,6 +781,8 @@ func TestSweepStuckUpgradingLabels_RemovesTerminalStateLabelAfterGrace(t *testin
 	terminalStates := []string{
 		v1alpha1.UpgradeStateHostAhead,
 		v1alpha1.UpgradeStateUnverifiedVersion,
+		v1alpha1.UpgradeStateKernelNotAllowed,
+		v1alpha1.UpgradeStatePassthroughReserved,
 	}
 	for _, st := range terminalStates {
 		t.Run(st, func(t *testing.T) {
@@ -1961,9 +1965,9 @@ func TestSyncUpgradeStateDrift_UnverifiedVersionStillObserves(t *testing.T) {
 	}
 }
 
-// TestSyncUpgradeStateDrift_HostAheadNoWarning 은 HostAhead 에서 어긋남이 유예를 넘겨도
-// DriverVersionDrift 경고를 내지 않음을 고정한다 — 호스트가 정책보다 높다는 같은 사실을 상태
-// 기계의 HostDriverAhead 이벤트가 이미 알린다. currentVersion 은 계속 실측을 따른다.
+// TestSyncUpgradeStateDrift_HostAheadNoWarning 은 HostAhead·KernelNotAllowed·PassthroughReserved 에서 어긋남이
+// 유예를 넘겨도 DriverVersionDrift 경고를 내지 않음을 고정한다 — 정책 목표와 호스트가 다르다는 같은 사실을 상태
+// 기계 이벤트(HostDriverAhead·KernelNotAllowed·PassthroughReserved)가 이미 알린다. currentVersion 은 실측을 따른다.
 func TestSyncUpgradeStateDrift_HostAheadNoWarning(t *testing.T) {
 	const (
 		nodeName      = "worker-drift-hostahead"
@@ -1971,30 +1975,34 @@ func TestSyncUpgradeStateDrift_HostAheadNoWarning(t *testing.T) {
 		policyVersion = "580.126.09"
 		hostVersion   = "580.178.04"
 	)
-	firstSeen := metav1.NewTime(time.Now().Add(-1 * time.Hour))
-	dus := makeDUS(dusName, nodeName, "furiosa", "warboy",
-		v1alpha1.UpgradeStateHostAhead, policyVersion, policyVersion)
-	dus.Status.DriftFirstSeen = &firstSeen
+	for _, st := range []string{v1alpha1.UpgradeStateHostAhead, v1alpha1.UpgradeStateKernelNotAllowed,
+		v1alpha1.UpgradeStatePassthroughReserved} {
+		t.Run(st, func(t *testing.T) {
+			firstSeen := metav1.NewTime(time.Now().Add(-1 * time.Hour))
+			dus := makeDUS(dusName, nodeName, "furiosa", "warboy", st, policyVersion, policyVersion)
+			dus.Status.DriftFirstSeen = &firstSeen
 
-	r := newReconciler(dus)
-	fakeRec := record.NewFakeRecorder(8)
-	r.Recorder = fakeRec
+			r := newReconciler(dus)
+			fakeRec := record.NewFakeRecorder(8)
+			r.Recorder = fakeRec
 
-	dip := makeDIP("furiosa-warboy", "warboy", policyVersion)
-	device := v1alpha1.DeviceEntry{Vendor: "furiosa", Model: "warboy", DriverVersion: hostVersion, DriverLoaded: true}
-	ctx := context.Background()
-	r.syncUpgradeState(ctx, nodeName, device, dip, "warboy", nil, hostVersion)
+			dip := makeDIP("furiosa-warboy", "warboy", policyVersion)
+			device := v1alpha1.DeviceEntry{Vendor: "furiosa", Model: "warboy", DriverVersion: hostVersion, DriverLoaded: true}
+			ctx := context.Background()
+			r.syncUpgradeState(ctx, nodeName, device, dip, "warboy", nil, hostVersion)
 
-	if hasRecorderEventReason(fakeRec, "DriverVersionDrift") {
-		t.Errorf("HostAhead 인데 DriverVersionDrift 경고가 발행됨 — HostDriverAhead 와 같은 사실의 중복")
-	}
-	var got v1alpha1.DriverUpgradeState
-	if err := r.Get(ctx, types.NamespacedName{Name: dusName}, &got); err != nil {
-		t.Fatalf("DUS 조회 실패: %v", err)
-	}
-	if got.Status.CurrentVersion != hostVersion {
-		t.Errorf("HostAhead 에서 currentVersion 이 실측을 따르지 않음: got %q, want %q",
-			got.Status.CurrentVersion, hostVersion)
+			if hasRecorderEventReason(fakeRec, "DriverVersionDrift") {
+				t.Errorf("%s 인데 DriverVersionDrift 경고가 발행됨 — 상태 기계 이벤트와 같은 사실의 중복", st)
+			}
+			var got v1alpha1.DriverUpgradeState
+			if err := r.Get(ctx, types.NamespacedName{Name: dusName}, &got); err != nil {
+				t.Fatalf("DUS 조회 실패: %v", err)
+			}
+			if got.Status.CurrentVersion != hostVersion {
+				t.Errorf("%s 에서 currentVersion 이 실측을 따르지 않음: got %q, want %q",
+					st, got.Status.CurrentVersion, hostVersion)
+			}
+		})
 	}
 }
 

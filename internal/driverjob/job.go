@@ -3,7 +3,7 @@
 // 상세: 상시 privileged driver DaemonSet 대신 "순간 install Job" 을 렌더한다. DS pod spec 을
 // 재사용하되 Job 전용으로 변형한다(세부는 renderJob 주석). node-agent 가 그대로 흡수할 수
 // 있도록 controller 에 의존하지 않는 독립 패키지로 둔다.
-// 생성일: 2026-07-16 | 수정일: 2026-10-28
+// 생성일: 2026-07-16 | 수정일: 2026-11-29
 // ============================================================
 
 // Package driverjob renders the one-shot driver install Job used by
@@ -12,6 +12,7 @@
 package driverjob
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 
@@ -101,7 +102,7 @@ func renderJob(
 		nodeSelector = pol.Spec.NodeSelector
 	}
 
-	// env: DS driver 컨테이너 env(안전장치 a/b/c) + RUN_MODE=job.
+	// env: DS driver 컨테이너 env(안전장치 a/b/c) + RUN_MODE=job, 그 뒤에 정책 spec.driver.env(AppendPolicyEnv).
 	// RUN_MODE=job 이 entrypoint 의 상주 while-loop 를 exit 0 으로 분기시킨다.
 	// 롤백은 정의상 내려가는 일이라 정책 가드를 넘어선다(RenderRollbackJob 주석 참조).
 	allowDowngrade := pol.Spec.Driver.AllowDowngrade
@@ -111,7 +112,7 @@ func renderJob(
 		versionSource = versionSourcePolicy
 	}
 
-	env := []corev1.EnvVar{
+	env := AppendPolicyEnv([]corev1.EnvVar{
 		{Name: "RUN_MODE", Value: "job"},
 		{Name: "DRIVER_VERSION", Value: version},
 		{Name: "REBOOT_STRATEGY", Value: pol.Spec.RebootStrategy},
@@ -119,7 +120,7 @@ func renderJob(
 		{Name: "ALLOW_DOWNGRADE", Value: strconv.FormatBool(allowDowngrade)},
 		{Name: "VERSION_SOURCE", Value: versionSource},
 		{Name: "SKIP_ON_PASSTHROUGH", Value: strconv.FormatBool(pol.Spec.Driver.SkipOnPassthrough)},
-	}
+	}, pol.Spec.Driver.Env)
 
 	volumeMounts := []corev1.VolumeMount{
 		{Name: "host-modules", MountPath: "/lib/modules"},
@@ -136,17 +137,15 @@ func renderJob(
 		hostPathVolume("device-plugins", "/var/lib/kubelet/device-plugins"),
 	}
 
-	// Furiosa APT 인증 Secret 마운트 — Warboy 전용(DS 경로와 동일 규칙).
+	// Furiosa APT 인증 Secret 마운트 — Warboy 전용(DS 경로와 동일 규칙, 공개 GAR 저장소면 optional).
 	// RNGD 는 공개 repo 라 entrypoint 가 /secrets 를 참조하지 않으므로 마운트하지 않는다
 	// (secret 부재 클러스터에서 install Job 파드가 스케줄 실패하는 버그를 Job 경로에 복제하지 않음).
 	if a, ok := driveradapter.ForModel(pol.Spec.Vendor, pol.Spec.Model); ok && a.AptAuthRequired() {
 		volumeMounts = append(volumeMounts,
 			corev1.VolumeMount{Name: "furiosa-auth", MountPath: "/secrets", ReadOnly: true})
 		volumes = append(volumes, corev1.Volume{
-			Name: "furiosa-auth",
-			VolumeSource: corev1.VolumeSource{
-				Secret: &corev1.SecretVolumeSource{SecretName: driveradapter.AptAuthSecretName},
-			},
+			Name:         "furiosa-auth",
+			VolumeSource: corev1.VolumeSource{Secret: AptAuthSecretSource(pol)},
 		})
 	}
 
@@ -211,6 +210,57 @@ func renderJob(
 		},
 	}
 	return job
+}
+
+// fixedEnvNames 는 operator 가 설치기 컨테이너에 정하는 환경변수 이름이다. 정책 spec.driver.env 는 컨테이너가 그
+// 이름을 실제로 넣는지와 무관하게 이 이름을 쓸 수 없다 — daemonset 모드 driver 컨테이너는 RUN_MODE 를 넣지 않지만
+// 정책이 RUN_MODE=job 을 넣으면 설치기가 설치 뒤 종료해 재시작을 되풀이한다.
+var fixedEnvNames = []string{
+	"RUN_MODE", "DRIVER_VERSION", "REBOOT_STRATEGY", "VENDOR", "ALLOW_DOWNGRADE", "VERSION_SOURCE", "SKIP_ON_PASSTHROUGH",
+}
+
+// AppendPolicyEnv 는 operator 가 정하는 고정 env 뒤에 정책 spec.driver.env 를 붙인다. 이름이 fixedEnvNames 이거나
+// fixed 에 있는 정책 항목은 버린다 — 설치기 옵션은 정책으로 더하되 설치 대상·모드는 정책의 다른 필드가 정하고 상태
+// 기계가 Job 의 DRIVER_VERSION 을 읽는다. install·rollback·설치 전 점검 Job 과 daemonset 모드의 드라이버 컨테이너가
+// 이 함수 하나를 쓴다. fixed 는 바꾸지 않는다.
+func AppendPolicyEnv(fixed []corev1.EnvVar, extra []npuv1alpha1.KV) []corev1.EnvVar {
+	out := make([]corev1.EnvVar, len(fixed), len(fixed)+len(extra))
+	copy(out, fixed)
+	for _, kv := range extra {
+		if slices.Contains(fixedEnvNames, kv.Name) ||
+			slices.ContainsFunc(fixed, func(e corev1.EnvVar) bool { return e.Name == kv.Name }) {
+			continue
+		}
+		out = append(out, corev1.EnvVar{Name: kv.Name, Value: kv.Value})
+	}
+	return out
+}
+
+// FuriosaAptRepoEnv 는 Warboy 설치기가 읽는 APT 저장소 선택 env 다. 값은 archive(기본, 인증이 필요한
+// archive.furiosa.ai) 또는 gar(인증 없는 공개 GAR 저장소)다. 정책 spec.driver.env 로 넣는다.
+const FuriosaAptRepoEnv = "FURIOSA_APT_REPO"
+
+// AptAuthSecretOptional 은 정책 spec.driver.env 가 공개 GAR 저장소(FURIOSA_APT_REPO=gar)를 골라 APT 인증
+// Secret 없이도 설치되는지다. 같은 이름이 여럿이면 컨테이너처럼 마지막 값을 본다. 참이면 렌더러는 Secret 볼륨을
+// optional 로 붙이고(있으면 마운트) 상태 기계는 Secret 을 기다리지 않는다. 미지정·archive·그 밖의 값은 필수다.
+func AptAuthSecretOptional(pol *npuv1alpha1.DriverInstallPolicy) bool {
+	gar := false
+	for _, kv := range pol.Spec.Driver.Env {
+		if kv.Name == FuriosaAptRepoEnv {
+			gar = kv.Value == "gar"
+		}
+	}
+	return gar
+}
+
+// AptAuthSecretSource 는 APT 인증 Secret 볼륨 소스다. AptAuthSecretOptional 이면 optional, 아니면 종전과 같다
+// (Optional 미지정 — Secret 이 없으면 파드가 뜨지 않는다). install Job 과 드라이버 DS 가 같이 쓴다.
+func AptAuthSecretSource(pol *npuv1alpha1.DriverInstallPolicy) *corev1.SecretVolumeSource {
+	s := &corev1.SecretVolumeSource{SecretName: driveradapter.AptAuthSecretName}
+	if AptAuthSecretOptional(pol) {
+		s.Optional = boolPtr(true)
+	}
+	return s
 }
 
 // versionSourcePolicy 는 정책이 선언한 버전을 그대로 쓰라는 값이다(entrypoint 의 VERSION_SOURCE).

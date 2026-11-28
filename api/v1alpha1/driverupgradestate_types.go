@@ -1,6 +1,6 @@
 // driverupgradestate_types.go: DriverUpgradeState CRD 타입 정의
 // 상세: 노드별 드라이버 업그레이드 상태를 추적하는 클러스터 스코프 CRD
-// 생성일: 2026-04-13 | 수정일: 2026-10-14
+// 생성일: 2026-04-13 | 수정일: 2026-11-29
 
 package v1alpha1
 
@@ -30,14 +30,26 @@ func RollbackRequestAccepted(state string) bool {
 	return false
 }
 
+// ReportOnlyState 는 설치 Job·cordon·업그레이드 슬롯 없이 멈춰 이유만 보고하는 종점인지다. 사이클을 열기
+// 전에 들어가고, 조건이 풀리면 상태 기계가 Idle 로 되돌린다. 사이클 종료·버전 관측·CLI 진단·조정자 사건
+// 판정이 이 목록 하나를 쓴다 — 종점을 더할 때 한 곳만 고치면 된다.
+func ReportOnlyState(state string) bool {
+	switch state {
+	case UpgradeStateUnverifiedVersion, UpgradeStateHostAhead, UpgradeStateKernelNotAllowed,
+		UpgradeStatePassthroughReserved:
+		return true
+	}
+	return false
+}
+
 // UpgradeCycleClosed 는 업그레이드 사이클이 끝나 노드의 driver-upgrading 라벨을 쥐지 않는 상태인지다(Failed 는 cordon 을 남길 수 있다).
 // 사이클 라벨 정리(defer·stuck 스윕)가 이 술어 하나를 쓴다.
 func UpgradeCycleClosed(state string) bool {
 	switch state {
-	case "", UpgradeStateIdle, UpgradeStateFailed, UpgradeStateHostAhead, UpgradeStateUnverifiedVersion:
+	case "", UpgradeStateIdle, UpgradeStateFailed:
 		return true
 	}
-	return false
+	return ReportOnlyState(state)
 }
 
 // VersionObservationAllowed 는 NodeDeviceReport 실측을 status.currentVersion 에 반영하고
@@ -45,13 +57,9 @@ func UpgradeCycleClosed(state string) bool {
 // (internal/verification)가 같은 술어를 써야 한쪽만 감지가 꺼지는 것을 막는다.
 // 사이클 중간은 상태 기계가 DesiredVersion·PreviousVersion 을 소유해 밖에서 덮으면 롤백이 깨지고,
 // 그 사이의 불일치는 설계상 정상이라 드리프트로 읽으면 오경보가 되므로 제외한다. Failed 는 사이클 결과(currentVersion)를 보존해야 하므로 제외한다.
-// Failed 복구 판정은 currentVersion 을 보지 않고 NDR 의 로드 버전·검증을 읽는다. 받아들이는 것은 Idle 과 두 보고 전용 종점(UnverifiedVersion·HostAhead)뿐이다.
+// Failed 복구 판정은 currentVersion 을 보지 않고 NDR 의 로드 버전·검증을 읽는다. 받아들이는 것은 Idle 과 보고 전용 종점(ReportOnlyState)뿐이다.
 func VersionObservationAllowed(state string) bool {
-	switch state {
-	case UpgradeStateIdle, UpgradeStateUnverifiedVersion, UpgradeStateHostAhead:
-		return true
-	}
-	return false
+	return state == UpgradeStateIdle || ReportOnlyState(state)
 }
 
 // 업그레이드 상태 상수
@@ -77,6 +85,15 @@ const (
 	// 꺼져 있을 때 진입하는 보고 전용 종점이다. install Job·cordon 을 만들지 않는다. 정책 버전을
 	// 올리거나 allowDowngrade·versionSource=Host 로 바꾸면 Idle 로 돌아간다.
 	UpgradeStateHostAhead = "HostAhead"
+	// UpgradeStateKernelNotAllowed 는 노드 커널(node.status.nodeInfo.kernelVersion)이 spec.kernelAllowlist 밖이라
+	// 사이클을 열지 않은 보고 전용 종점이다. install Job·cordon·업그레이드 슬롯을 쓰지 않는다. 허용된 커널로
+	// 부팅하거나 허용 목록을 고치면, 또는 목표 버전이 바뀌면 Idle 로 돌아가 다시 판정받는다.
+	UpgradeStateKernelNotAllowed = "KernelNotAllowed"
+	// UpgradeStatePassthroughReserved 는 이 벤더 장치가 모두 vfio-pci 에 바인딩됐거나(NDR driverBinding) 노드의
+	// 가속기 전부가 passthrough 예약(NDR status.passthroughReserved)이라 드라이버를 설치하지 않는 보고 전용
+	// 종점이다(정책 skipOnPassthrough=true). install Job·cordon 을 만들지 않고, 호스트에서 바인딩을 풀거나
+	// skipOnPassthrough=false 로 바꾸면 Idle 로 돌아간다.
+	UpgradeStatePassthroughReserved = "PassthroughReserved"
 	// UpgradeStateRebootRequired 는 install 성공 후 로드된 커널 모듈 버전 교체에 노드 재부팅이
 	// 필요할 때(NDR.needsReboot=true, 계열 전환·같은 계열 patch 교체 모두) validator 체인 앞에서
 	// 진입하는 상태입니다.

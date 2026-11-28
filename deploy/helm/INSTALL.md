@@ -1,4 +1,4 @@
-<!-- INSTALL.md: kcloud-operator Helm 설치와 확인 절차 | 생성일: 2026-09-14 | 수정일: 2026-10-28 -->
+<!-- INSTALL.md: kcloud-operator Helm 설치와 확인 절차 | 생성일: 2026-09-14 | 수정일: 2026-11-29 -->
 
 # kcloud-operator 설치 · 확인 절차
 
@@ -156,7 +156,7 @@ kubectl -n kcloud get jobs
 
 이름은 `<노드>-<벤더>` 형식이고 열은 NODE, VENDOR, STATE, CURRENT, DESIRED 입니다. 설치 Job 이 끝나면 상태가 `Idle` 로 돌아옵니다. 드라이버 설치 Job 도 `kcloud` 네임스페이스에 생깁니다. `Installing` 이 오래 유지되면 그 Job 의 로그를 확인합니다. Warboy 설치 파드가 `ContainerCreating` 에 머물고 `kubectl -n kcloud describe pod <파드>` 이벤트에 `secret "furiosa-apt-auth" not found` 가 보이거나(0.8.1), Warboy 가 `Idle` 인데 드라이버가 없고 `kubectl describe driverupgradestate <노드>-furiosa` 의 사유가 `설치 Secret … 없음` 이면(0.8.1 다음 버전) 3단계의 Secret 을 만듭니다.
 
-`kubectl npu driver status` 는 `Failed` 인 행의 사유를 표 아래 `Failed 상세` 에 한 줄씩 보여 줍니다. 사유가 hold 된 패키지이면 11절의 "NVIDIA 드라이버 설치가 hold 된 패키지에 막힐 때" 를 봅니다.
+`kubectl npu driver status` 는 `Failed` 와 보고 전용 종점(`UnverifiedVersion`·`HostAhead`·`KernelNotAllowed`·`PassthroughReserved`) 행의 사유를 표 아래 `멈춘 이유` 절에 `<노드>/<벤더> <상태>: <사유>` 형식으로 한 줄씩 보여 줍니다. 사유가 hold 된 패키지이면 11절의 "NVIDIA 드라이버 설치가 hold 된 패키지에 막힐 때" 를 봅니다. 이 표와 절은 사람이 읽는 출력이라 형식이 바뀔 수 있으므로, 스크립트는 `kubectl npu status --json` 의 `nodes[].upgrades[].state`·`message` 를 읽습니다.
 
 ## 10. 확인 5 — 노드 자원 광고
 

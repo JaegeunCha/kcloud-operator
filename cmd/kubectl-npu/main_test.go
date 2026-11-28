@@ -1,7 +1,7 @@
 // main_test.go: kubectl-npu 사람용 텍스트 출력 포맷 테스트
 // 상세: 같은 노드에 붙은 장치 여러 대가 표에서 서로 구분되는지 본다(벤더·모델·버전이
 // 같고 PCI 만 다른 경우). describe 명령의 렌더·인자 파싱도 여기서 시험한다.
-// 생성일: 2026-08-11 | 수정일: 2026-10-28
+// 생성일: 2026-08-11 | 수정일: 2026-11-29
 package main
 
 import (
@@ -993,63 +993,90 @@ func TestPrintDriverStatusText_빈값은대시(t *testing.T) {
 	}
 }
 
-// TestPrintDriverStatusText_Failed상세 는 Failed 행의 사유만 표 아래 상세 절에 나오는지 본다. 사유가 있어도 Idle·HostAhead
-// 행의 것은 나오지 않는다.
-func TestPrintDriverStatusText_Failed상세(t *testing.T) {
+// TestPrintDriverStatusText_멈춘이유 는 Failed 와 보고 전용 종점 행의 사유가 상태와 함께 표 아래 "멈춘 이유" 절에
+// 나오는지 본다. KernelNotAllowed 처럼 원인(커널·허용 목록·조치)이 message 에만 있는 상태도 보여야 한다. Idle 행의
+// 사유는 나오지 않는다.
+func TestPrintDriverStatusText_멈춘이유(t *testing.T) {
 	msg := "설치 전 점검 실패(노드 cordon 하지 않음): hold 된 패키지(libx11-6)가 드라이버 설치를 막는다"
-	hostAheadMsg := "호스트 드라이버 590.48.01 가 정책 버전 580.126.09 보다 높다"
+	kernelMsg := "노드 커널(5.15.0-179-generic)이 spec.kernelAllowlist [6.8.*] 에 없어 설치 Job·cordon 없이 멈춘다"
 	status := &npuctl.ClusterStatus{Nodes: []npuctl.NodeStatus{
 		{Name: "worker1", Upgrades: []npuctl.UpgradeStatus{{Vendor: "nvidia", State: "Failed", Message: msg}}},
 		{Name: "worker2", Upgrades: []npuctl.UpgradeStatus{{Vendor: "nvidia", State: "Idle", Message: "검증 성공(job)"}}},
-		{Name: "worker3", Upgrades: []npuctl.UpgradeStatus{{Vendor: "nvidia", State: "HostAhead", Message: hostAheadMsg}}},
+		{Name: "worker3", Upgrades: []npuctl.UpgradeStatus{
+			{Vendor: "furiosa", State: "KernelNotAllowed", Message: kernelMsg}}},
 	}}
 	out := captureStdout(t, func() { printDriverStatusText(status) })
-	if !strings.Contains(out, "\n\nFailed 상세:\n  worker1/nvidia: "+msg+"\n") {
-		t.Errorf("Failed 상세 줄 없음: %q", out)
+	if !strings.Contains(out, "\n\n멈춘 이유:\n  worker1/nvidia Failed: "+msg+"\n") {
+		t.Errorf("Failed 줄 없음: %q", out)
+	}
+	if !strings.Contains(out, "  worker3/furiosa KernelNotAllowed: "+kernelMsg+"\n") {
+		t.Errorf("KernelNotAllowed 줄 없음: %q", out)
 	}
 	if strings.Contains(out, "검증 성공(job)") {
-		t.Errorf("Idle 행의 메시지가 상세에 나왔다: %q", out)
-	}
-	if strings.Contains(out, hostAheadMsg) {
-		t.Errorf("HostAhead 행의 메시지가 상세에 나왔다: %q", out)
+		t.Errorf("Idle 행의 메시지가 나왔다: %q", out)
 	}
 }
 
-// TestPrintDriverStatusText_Failed메시지없으면상세없음 은 사유가 빈 Failed 행에 상세 절을 만들지 않는다.
-func TestPrintDriverStatusText_Failed메시지없으면상세없음(t *testing.T) {
+// TestInstallDocMatchesStoppedDetails 는 설치 문서(deploy/helm/INSTALL.md)가 driver status 표 아래 절을 지금 출력과
+// 같은 이름·줄 형식으로 설명하고 스크립트에 --json 을 권하는지 본다 — 절 이름이나 줄 형식을 바꾸면 문서도 함께 고친다.
+func TestInstallDocMatchesStoppedDetails(t *testing.T) {
+	raw, err := os.ReadFile("../../deploy/helm/INSTALL.md")
+	if err != nil {
+		t.Fatalf("INSTALL.md 읽기 실패: %v", err)
+	}
+	out := captureStdout(t, func() {
+		printStoppedDetails(stoppedUpgradeLines(&npuctl.ClusterStatus{Nodes: []npuctl.NodeStatus{
+			{Name: "n1", Upgrades: []npuctl.UpgradeStatus{{Vendor: "furiosa", State: "KernelNotAllowed", Message: "사유"}}},
+		}}))
+	})
+	if !strings.Contains(out, "멈춘 이유:\n  n1/furiosa KernelNotAllowed: 사유\n") {
+		t.Fatalf("출력 형식이 문서 설명과 다르다: %q", out)
+	}
+	for _, want := range []string{"`멈춘 이유`", "`<노드>/<벤더> <상태>: <사유>`", "kubectl npu status --json"} {
+		if !strings.Contains(string(raw), want) {
+			t.Errorf("INSTALL.md 에 %q 가 없다 — driver status 설명이 출력과 어긋난다", want)
+		}
+	}
+}
+
+// TestPrintDriverStatusText_사유없으면절없음 은 사유가 빈 Failed 행에 "멈춘 이유" 절을 만들지 않는다.
+func TestPrintDriverStatusText_사유없으면절없음(t *testing.T) {
 	status := &npuctl.ClusterStatus{Nodes: []npuctl.NodeStatus{
 		{Name: "worker1", Upgrades: []npuctl.UpgradeStatus{{Vendor: "nvidia", State: "Failed"}}},
 	}}
 	out := captureStdout(t, func() { printDriverStatusText(status) })
-	if strings.Contains(out, "Failed 상세") {
-		t.Errorf("사유 없는 Failed 에 상세 절: %q", out)
+	if strings.Contains(out, "멈춘 이유") {
+		t.Errorf("사유 없는 Failed 에 절이 생겼다: %q", out)
 	}
 }
 
-// TestPrintStatusText_DUS절에도Failed상세 는 status 명령의 DriverUpgradeState 절에도
-// Failed 행의 사유를 표 아래 상세 절에 나타내는지 본다.
-func TestPrintStatusText_DUS절에도Failed상세(t *testing.T) {
+// TestPrintStatusText_DUS절에도멈춘이유 는 status 명령의 DriverUpgradeState 절에도 멈춘 행의 사유를 표 아래에
+// 나타내는지 본다.
+func TestPrintStatusText_DUS절에도멈춘이유(t *testing.T) {
 	msg := "설치 전 점검 실패(노드 cordon 하지 않음): hold 된 패키지(libx11-6)가 드라이버 설치를 막는다"
 	status := &npuctl.ClusterStatus{Nodes: []npuctl.NodeStatus{
 		{Name: "worker1", Upgrades: []npuctl.UpgradeStatus{{Vendor: "nvidia", State: "Failed", Message: msg}}},
 	}}
 	out := captureStdout(t, func() { printStatusText(status) })
-	if !strings.Contains(out, "\n\nFailed 상세:\n  worker1/nvidia: "+msg+"\n") {
-		t.Errorf("status 의 Failed 상세 없음: %q", out)
+	if !strings.Contains(out, "\n\n멈춘 이유:\n  worker1/nvidia Failed: "+msg+"\n") {
+		t.Errorf("status 의 멈춘 이유 없음: %q", out)
 	}
 }
 
-// TestBuildDiagnoseRows_HostAhead에는사유미부착 는 diagnose 의 HostAhead 행에 사유가 붙지
-// 않는지 본다 — HostAhead 는 호스트 드라이버가 목표보다 높은 상태이고 실패가 아니므로
-// 실패 사유를 붙이지 않는다.
-func TestBuildDiagnoseRows_HostAhead에는사유미부착(t *testing.T) {
+// TestBuildDiagnoseRows_보고전용종점에도사유 는 diagnose 의 보고 전용 종점 행(HostAhead·KernelNotAllowed 등)에도
+// DUS 사유가 붙는지 본다 — 멈춘 원인과 조치가 message 에만 있다.
+func TestBuildDiagnoseRows_보고전용종점에도사유(t *testing.T) {
 	status := &npuctl.ClusterStatus{Nodes: []npuctl.NodeStatus{
 		{Name: "worker1", Upgrades: []npuctl.UpgradeStatus{{Vendor: "nvidia", State: "HostAhead", Message: "호스트가 더 높다"}}},
+		{Name: "worker2", Upgrades: []npuctl.UpgradeStatus{
+			{Vendor: "furiosa", State: "KernelNotAllowed", Message: "커널이 목록 밖"}}},
 	}}
+	got := map[string]string{}
 	for _, r := range buildDiagnoseRows(status, nil, nil, nil) {
-		if r.category == "upgrade" && strings.Contains(r.detail, "호스트가 더 높다") {
-			t.Errorf("HostAhead 행에 사유가 붙었다: %q", r.detail)
-		}
+		got[r.node] = r.detail
+	}
+	if !strings.Contains(got["worker1"], " — 호스트가 더 높다") || !strings.Contains(got["worker2"], " — 커널이 목록 밖") {
+		t.Errorf("보고 전용 종점 행에 사유가 없다: %v", got)
 	}
 }
 
@@ -1556,6 +1583,8 @@ func TestBuildDiagnoseRows_종점과롤백보류(t *testing.T) {
 		{Name: "n1", Upgrades: up(npuctl.UpgradeStatus{
 			State: "HostAhead", CurrentVersion: "580.178.04", DesiredVersion: "580.126.09"})},
 		{Name: "n2", Upgrades: up(npuctl.UpgradeStatus{State: "UnverifiedVersion", DesiredVersion: "590.1.1"})},
+		{Name: "n6", Upgrades: up(npuctl.UpgradeStatus{State: "KernelNotAllowed", DesiredVersion: "2026.3.1"})},
+		{Name: "n7", Upgrades: up(npuctl.UpgradeStatus{State: "PassthroughReserved", DesiredVersion: "580.178.04"})},
 		{Name: "n3", Upgrades: up(npuctl.UpgradeStatus{
 			State: "Idle", CurrentVersion: "580.178.04", DesiredVersion: "580.126.09", RolledBackVersion: "580.126.09"})},
 		{Name: "n4", Upgrades: up(npuctl.UpgradeStatus{
@@ -1569,8 +1598,9 @@ func TestBuildDiagnoseRows_종점과롤백보류(t *testing.T) {
 	for _, r := range rows {
 		got[r.node] = r.detail
 	}
-	if len(rows) != 3 || got["n4"] != "" || got["n5"] != "" {
-		t.Fatalf("행 %d개 %+v — n1·n2·n3 셋이어야 한다(n4 정상, n5 롤백 진행 중은 행 없음)", len(rows), rows)
+	if len(rows) != 5 || got["n4"] != "" || got["n5"] != "" || !strings.Contains(got["n6"], "state=KernelNotAllowed") ||
+		!strings.Contains(got["n7"], "state=PassthroughReserved") {
+		t.Fatalf("행 %d개 %+v — n1·n2·n3·n6·n7 다섯이어야 한다(n4 정상, n5 롤백 진행 중은 행 없음)", len(rows), rows)
 	}
 	if !strings.Contains(got["n1"], "state=HostAhead") || !strings.Contains(got["n1"], "current=580.178.04") {
 		t.Errorf("n1 detail=%q", got["n1"])
@@ -1607,11 +1637,41 @@ func TestParseUpgradeArgs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.vendor != "nvidia" || p.version != "580.126.09" || p.model != "generic" || !p.force || !p.yes || p.auto {
+	if p.vendor != "nvidia" || p.version != "580.126.09" || p.model != "generic" || !p.force || !p.yes || p.auto ||
+		p.allowUnverified {
 		t.Fatalf("parsed = %+v", p)
 	}
 	if _, err := parseUpgradeArgs([]string{"nvidia"}); err == nil {
 		t.Fatal("--version 없이 통과했다")
+	}
+	// --allow-unverified 는 --force(drain 강제)와 따로 받는다 — 하나가 다른 하나를 켜지 않는다.
+	p, err = parseUpgradeArgs([]string{"nvidia", "--version", "570.195.03", "--allow-unverified"})
+	if err != nil || !p.allowUnverified || p.force {
+		t.Fatalf("parsed = %+v, err=%v", p, err)
+	}
+}
+
+// TestUnverifiedUpgradeHelp 는 목록 밖 버전 거절 안내가 허용 목록과 진행 방법 세 가지(목록 안 버전·목록 추가·
+// --allow-unverified)를 모두 보여 주는지 본다.
+func TestUnverifiedUpgradeHelp(t *testing.T) {
+	out := unverifiedUpgradeHelp(upgradeArgs{vendor: "nvidia"}, &npuctl.UnverifiedVersionError{
+		Policy: "kcloud-nvidia", Version: "570.195.03", Verified: []string{"580.126.09", "580.178.04"},
+	})
+	for _, want := range []string{
+		"570.195.03", "kcloud-nvidia", "허용된 버전: 580.126.09, 580.178.04",
+		"kubectl npu upgrade nvidia --version <허용된 버전>", "verifiedVersions(helm 값)에 570.195.03 를 추가",
+		"--allow-unverified",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("안내에 %q 없음:\n%s", want, out)
+		}
+	}
+	// 정책에 model 이 있으면 다시 실행할 명령에 --model 을 넣는다 — furiosa 정책이 둘이면 없을 때 고르지 못한다.
+	out = unverifiedUpgradeHelp(upgradeArgs{vendor: "furiosa"}, &npuctl.UnverifiedVersionError{
+		Policy: "kcloud-furiosa", Model: "warboy", Version: "1.9.9", Verified: []string{"1.9.9-3"},
+	})
+	if !strings.Contains(out, "kubectl npu upgrade furiosa --model warboy --version <허용된 버전>") {
+		t.Errorf("안내에 --model 이 없다:\n%s", out)
 	}
 }
 

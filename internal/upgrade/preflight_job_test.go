@@ -1,10 +1,10 @@
 // ============================================================
 // preflight_job_test.go: PreFlight 설치 전 점검 Job 실행·판정 시험
-// 상세: fake client 로 점검 Job 생성·대기·통과·hold 충돌·판정 불가(옛 이미지·이미지 pull 실패와 유예 경계)·낡은 Job 재생성·API 오류를 본다.
-//       hold 충돌이면 노드를 cordon 하지 않고 다른 사이클의 노드 라벨도 지우지 않은 채 Failed 로 가는지 단정한다.
-//       점검 Job 을 기다리는 회차에는 PreFlight 경고 세 개를 다시 내지 않는지도 본다.
+// 상세: fake client 로 점검 Job 생성·대기·통과·hold 충돌·판정 불가(옛 이미지·이미지 pull 실패와 유예 경계)·낡은 Job 과
+//       진입 전에 끝난 Job 재생성·API 오류를 본다. hold 충돌이면 노드를 cordon 하지 않고 다른 사이클의 노드 라벨도
+//       지우지 않은 채 Failed 로 가는지 단정한다. 점검 Job 을 기다리는 회차에는 PreFlight 경고 세 개를 다시 내지 않는지,
 //       점검 Job 이 노드 커널로 고른 사전 컴파일 이미지(status.resolvedImage)를 쓰고 대기 회차에도 그 값이 갱신되는지도 본다.
-// 생성일: 2026-10-27 | 수정일: 2026-10-28
+// 생성일: 2026-10-27 | 수정일: 2026-11-29
 // ============================================================
 
 package upgrade
@@ -641,6 +641,35 @@ func TestHandlePreFlight_StalePreflightJob_Recreated(t *testing.T) {
 	var job batchv1.Job
 	if err := sm.Get(context.Background(), preflightKey(), &job); err != nil || jobDriverVersion(&job) != verNew {
 		t.Errorf("새 점검 Job: err=%v version=%q", err, jobDriverVersion(&job))
+	}
+}
+
+// 같은 이미지·버전이라도 이 PreFlight 진입 전에 끝난 점검 Job(결과를 읽기 전에 종점으로 떠난 지난 사이클의 것)은
+// 결과를 읽지 않고 지운 뒤 다시 돌린다 — 읽으면 지난 사이클의 통과·차단을 이번 사이클 판정으로 쓴다. 완료·실패 둘 다.
+func TestHandlePreFlight_PreflightJobFromBeforeThisStateRerun(t *testing.T) {
+	past := metav1.NewTime(time.Now().Add(-5 * time.Minute))
+	completed := markJob(driverjob.RenderPreflightJob(makeAptJobDIP(verNew), jNode, imgNew, verNew), true, false)
+	completed.Status.CompletionTime = &past
+	failed := markJob(driverjob.RenderPreflightJob(makeAptJobDIP(verNew), jNode, imgNew, verNew), false, true)
+	failed.Status.Conditions[0].LastTransitionTime = past
+	for name, stale := range map[string]*batchv1.Job{"완료": completed, "실패": failed} {
+		t.Run(name, func(t *testing.T) {
+			dus := makeJobDUS(v1alpha1.UpgradeStatePreFlight, "", verNew) // 지금 PreFlight 진입
+			dip := makeAptJobDIP(verNew)
+			sm := newUpgradeSMWithRecorder(dus, dip, readyNode(true), stale)
+			if _, _, err := sm.handlePreFlight(context.Background(), dus, dip); err != nil {
+				t.Fatalf("1차 handlePreFlight: %v", err)
+			}
+			if dus.Status.State != v1alpha1.UpgradeStatePreFlight || !preflightGone(t, sm) {
+				t.Fatalf("state=%s gone=%v — 지난 사이클의 점검 결과를 읽었다", dus.Status.State, preflightGone(t, sm))
+			}
+			if _, _, err := sm.handlePreFlight(context.Background(), dus, dip); err != nil {
+				t.Fatalf("2차 handlePreFlight: %v", err)
+			}
+			if !hasEvent(drainEvents(sm), "DriverPreflightStarted") {
+				t.Error("점검 Job 을 다시 돌리지 않았다")
+			}
+		})
 	}
 }
 

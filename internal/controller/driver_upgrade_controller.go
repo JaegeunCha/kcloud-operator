@@ -3,7 +3,7 @@
 // 상세: DriverUpgradeState CRD를 감시하고 UpgradeStateMachine을 호출하여
 //       노드별 드라이버 업그레이드 상태 전이를 수행합니다.
 //       ensureUpgradeStates()로 NodeDeviceReport 기반 DUS CR을 자동 생성합니다.
-// 생성일: 2026-04-13 | 수정일: 2026-10-28
+// 생성일: 2026-04-13 | 수정일: 2026-11-29
 // ============================================================
 
 package controller
@@ -356,6 +356,14 @@ func driftBaseline(s *v1alpha1.DriverUpgradeState, desired, observed string) str
 	return desired
 }
 
+// driftReportedByState 는 정책 목표와 호스트 버전의 어긋남을 상태 기계 이벤트가 이미 알리는 종점인지다 —
+// HostAhead·KernelNotAllowed·PassthroughReserved. 거기서 DriverVersionDrift 를 또 내면 같은 사실을
+// "operator 밖에서 바뀌었다" 로 잘못 읽게 한다. UnverifiedVersion 은 경고를 유지한다.
+func driftReportedByState(state string) bool {
+	return state == v1alpha1.UpgradeStateHostAhead || state == v1alpha1.UpgradeStateKernelNotAllowed ||
+		state == v1alpha1.UpgradeStatePassthroughReserved
+}
+
 // timeOrZero 는 *metav1.Time 이 nil 이면 zero time.Time 을 돌려준다(EvaluateVersionDrift 입력 변환용).
 func timeOrZero(t *metav1.Time) time.Time {
 	if t == nil {
@@ -415,9 +423,9 @@ func (r *DriverUpgradeReconciler) syncUpgradeState(ctx context.Context, nodeName
 	// 대역외 드라이버 변경 감지(감지 전용) — 기준과 NDR 관측값이 어긋난 채 유예를 넘기면 Warning 이벤트로만
 	// 알린다. 기준은 driftBaseline(보류 중이고 관측이 목표와 다르면 previousVersion, 그 밖은
 	// EffectiveDesiredVersion — Host 모드는 로드된 호스트 버전)이다. CurrentVersion 은 아래 동기화가
-	// 덮어써 못 쓴다. 상태 집합은 VersionObservationAllowed 의 셋(Idle·UnverifiedVersion·HostAhead)이다.
-	// Idle 만 보면 허용 목록 밖 버전에 머문 노드에서 감지가 꺼진다. HostAhead 에서는 같은 어긋남을
-	// 상태 기계의 HostDriverAhead 이벤트가 이미 알리므로 확정돼도 경고를 내지 않는다.
+	// 덮어써 못 쓴다. 상태 집합은 VersionObservationAllowed(Idle 과 보고 전용 종점)다. Idle 만 보면
+	// 허용 목록 밖 버전에 머문 노드에서 감지가 꺼진다. 같은 어긋남을 상태 기계 이벤트가 이미 알리는
+	// 종점(driftReportedByState)에서는 확정돼도 경고를 내지 않는다.
 	if v1alpha1.VersionObservationAllowed(existing.Status.State) && device.DriverVersion != "" {
 		verdict, reason := verification.EvaluateVersionDrift(verification.VersionDriftInput{
 			State:           existing.Status.State,
@@ -430,7 +438,7 @@ func (r *DriverUpgradeReconciler) syncUpgradeState(ctx context.Context, nodeName
 		next := existing.Status.DriftFirstSeen
 		switch verdict {
 		case verification.VersionDriftConfirmed:
-			if r.Recorder != nil && existing.Status.State != v1alpha1.UpgradeStateHostAhead {
+			if r.Recorder != nil && !driftReportedByState(existing.Status.State) {
 				r.Recorder.Event(&existing, corev1.EventTypeWarning, "DriverVersionDrift", reason)
 			}
 		case verification.VersionDriftPending:
