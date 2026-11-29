@@ -163,18 +163,21 @@ Usage:
   kubectl npu vendors                              벤더별 활성화 여부·목표 드라이버 버전
   kubectl npu health                               노드×장치 AcceleratorHealth 상태
   kubectl npu driver status                        노드×벤더 DriverUpgradeState 단계(State/Current/Desired)
-  kubectl npu driver rollback --node <노드> [--vendor v] [--model m] [--force]
+  kubectl npu driver rollback --node <노드> [--vendor v] [--model m] [--yes]
                                                     DriverUpgradeState.metadata 에 롤백 요청 어노테이션 patch(Idle·Failed 만)
   kubectl npu allocation status                    벤더별 allocation API(devicePlugin|dra) 노출 상태
-  kubectl npu allocation switch --vendor v --to devicePlugin|dra [--force]
+  kubectl npu allocation switch --vendor v --to devicePlugin|dra [--yes]
                                                     NPUClusterPolicy.spec.<vendor>.advertiseBy patch(선언만, 전환 판정은 컨트롤러)
   kubectl npu partition get                        노드×벤더 파티션 레이아웃(AcceleratorPartitionPolicy.spec.layout) 현황
-  kubectl npu partition apply --node n --vendor v --profile p --count-per-device n [--force]
+  kubectl npu partition apply --node n --vendor v --profile p --count-per-device n [--yes]
                                                     파티션 정책 적용(있으면 layout만 patch, 없으면 생성)
   kubectl npu sharing get                          노드×벤더 공유 방식(AcceleratorPartitionPolicy.spec.sharing) 현황
-  kubectl npu sharing apply --node n --vendor v --mode timeSliced|mps|exclusive [--replicas n] [--force]
+  kubectl npu sharing apply --node n --vendor v --mode timeSliced|mps|exclusive [--replicas n] [--yes]
                                                     공유 정책 적용(있으면 sharing만 patch, 없으면 생성)
   kubectl npu diagnose                             health·driver·allocation·capabilities·device-plugin 중 문제 있는 항목만 모아 냄
+
+확인 생략은 --yes(-y)입니다. driver rollback·allocation switch·partition apply·sharing apply 는 옛 이름 --force 도
+같은 뜻으로 받습니다(upgrade 의 --force 는 drain 강제).
 
 Vendors: nvidia, furiosa, rngd(furiosa RNGD 서브벤더), rebellions, tenstorrent
 
@@ -193,13 +196,13 @@ Examples:
   kubectl npu vendors
   kubectl npu health
   kubectl npu driver status
-  kubectl npu driver rollback --node k8s-worker1 --vendor nvidia --force
+  kubectl npu driver rollback --node k8s-worker1 --vendor nvidia --yes
   kubectl npu allocation status
-  kubectl npu allocation switch --vendor nvidia --to dra --force
+  kubectl npu allocation switch --vendor nvidia --to dra --yes
   kubectl npu partition get
-  kubectl npu partition apply --node k8s-worker1 --vendor nvidia --profile 1g.6gb --count-per-device 2 --force
+  kubectl npu partition apply --node k8s-worker1 --vendor nvidia --profile 1g.6gb --count-per-device 2 --yes
   kubectl npu sharing get
-  kubectl npu sharing apply --node k8s-worker1 --vendor nvidia --mode timeSliced --replicas 4 --force
+  kubectl npu sharing apply --node k8s-worker1 --vendor nvidia --mode timeSliced --replicas 4 --yes
   kubectl npu diagnose`)
 }
 
@@ -486,7 +489,7 @@ func cmdUpgrade(args []string) {
 			"DriverInstallPolicy %s 의 드라이버 버전을 %s → %s 로 바꿉니다(%s). 계속하시겠습니까? [y/N]: ",
 			preview.PolicyName, dashIfEmpty(preview.PreviousVersion), preview.NewVersion, effect)
 	}
-	ok, msg := confirmAction(os.Stdin, parsed.yes, "--yes")
+	ok, msg := confirmAction(os.Stdin, parsed.yes)
 	if !ok {
 		fmt.Fprintf(os.Stderr, "Error: %s\n", msg)
 		os.Exit(1)
@@ -564,7 +567,7 @@ func cmdToggle(args []string) {
 			"NPUClusterPolicy.spec.%s.enabled 를 %v → %v 로 바꿉니다(광고·DaemonSet 이 바뀝니다). 계속하시겠습니까? [y/N]: ",
 			preview.Vendor, preview.PreviousEnabled, preview.NewEnabled)
 	}
-	ok, msg := confirmAction(os.Stdin, parsed.yes, "--yes")
+	ok, msg := confirmAction(os.Stdin, parsed.yes)
 	if !ok {
 		fmt.Fprintf(os.Stderr, "Error: %s\n", msg)
 		os.Exit(1)
@@ -1140,6 +1143,9 @@ func stoppedUpgradeLines(status *npuctl.ClusterStatus) []string {
 			if (u.State == npuv1alpha1.UpgradeStateFailed || npuv1alpha1.ReportOnlyState(u.State)) && u.Message != "" {
 				lines = append(lines, fmt.Sprintf("  %s/%s %s: %s", n.Name, u.Vendor, u.State, u.Message))
 			}
+			if u.RollbackRefusal != "" { // 거부된 롤백은 Failed 를 거쳐 Idle 로 돌아와도 보인다
+				lines = append(lines, fmt.Sprintf("  %s/%s 롤백 거부: %s", n.Name, u.Vendor, u.RollbackRefusal))
+			}
 		}
 	}
 	return lines
@@ -1181,7 +1187,7 @@ type driverRollbackArgs struct {
 	force  bool
 }
 
-// parseDriverRollbackArgs 는 "--node <n> [--vendor <v>] [--model <m>] [--force]" 를
+// parseDriverRollbackArgs 는 "--node <n> [--vendor <v>] [--model <m>] [--yes]" 를
 // 파싱한다(순수 함수 — os.Exit·client 없이 시험 가능). --node 만 필수다 — vendor 를
 // 생략하면 pkg/npuctl.resolveDUS 가 그 노드에 DriverUpgradeState 가 하나뿐일 때만
 // 자동으로 고르고, 둘 이상이면(하이브리드 노드) 에러로 후보를 안내한다.
@@ -1202,10 +1208,10 @@ func parseDriverRollbackArgs(args []string) (driverRollbackArgs, error) {
 // confirmAction 은 생략 플래그(skip) 또는 대화식 확인(in 첫 줄이 y/yes, 대소문자 무관) 여부를
 // 가른다. skip=true 면 in 을 전혀 읽지 않고 즉시 통과한다 — 비대화식(스크립트·사고 대응)
 // 경로가 항상 있어야 한다는 계약을 지킨다. 입력이 없을 때(EOF, 파이프에 아무것도 안 보냄)도
-// "y/yes 가 아닌 입력"과 똑같이 거절한다 — 안전한 쪽으로 fail. 거절 메시지는 그 명령의
-// 생략 플래그 이름을 안내한다(rollback·switch·apply 는 --force, upgrade·toggle 은 --yes —
-// upgrade 의 --force 는 drain 강제라는 다른 뜻이다).
-func confirmAction(in io.Reader, skip bool, skipFlag string) (ok bool, msg string) {
+// "y/yes 가 아닌 입력"과 똑같이 거절한다 — 안전한 쪽으로 fail. 거절 메시지는 모든 확인 명령에
+// 공통인 생략 플래그 --yes 를 안내한다(rollback·switch·apply 는 옛 이름 --force 도 받고, upgrade 의
+// --force 는 drain 강제라는 다른 뜻이다).
+func confirmAction(in io.Reader, skip bool) (ok bool, msg string) {
 	if skip {
 		return true, ""
 	}
@@ -1213,13 +1219,7 @@ func confirmAction(in io.Reader, skip bool, skipFlag string) (ok bool, msg strin
 	if a := strings.ToLower(strings.TrimSpace(line)); a == "y" || a == "yes" {
 		return true, ""
 	}
-	return false, "확인되지 않았습니다 — " + skipFlag + " 로 확인 없이 실행하거나 프롬프트에 y 로 답하세요"
-}
-
-// confirmRollback 은 --force 로 생략하는 네 명령(driver rollback·allocation switch·
-// partition apply·sharing apply)의 기존 진입점이다.
-func confirmRollback(in io.Reader, force bool) (ok bool, msg string) {
-	return confirmAction(in, force, "--force")
+	return false, "확인되지 않았습니다 — --yes 로 확인 없이 실행하거나 프롬프트에 y 로 답하세요"
 }
 
 // cmdDriverRollback 은 DriverUpgradeState.metadata 에 롤백 요청 어노테이션을 patch한다.
@@ -1229,14 +1229,14 @@ func cmdDriverRollback(args []string) {
 	parsed, err := parseDriverRollbackArgs(args)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		fmt.Fprintln(os.Stderr, "Usage: kubectl npu driver rollback --node <노드> [--vendor <벤더>] [--model <모델>] [--force]")
+		fmt.Fprintln(os.Stderr, "Usage: kubectl npu driver rollback --node <노드> [--vendor <벤더>] [--model <모델>] [--yes]")
 		os.Exit(1)
 	}
 
 	c := newClientOrExit()
 	ctx := context.Background()
 
-	// 확인 없이 실행되는 경로(--force)는 미리보기 조회 자체를 건너뛴다 — 스크립트·사고
+	// 확인 없이 실행되는 경로(--yes)는 미리보기 조회 자체를 건너뛴다 — 스크립트·사고
 	// 대응 경로는 조회 왕복 하나라도 줄이는 편이 낫고, 어차피 사람에게 보여줄 프롬프트가
 	// 없다. 대화식 경로만 먼저 조회해 "무엇을 되돌리는지"(현재 상태·이전 버전)를 확인
 	// 받기 전에 보여준다 — 반사적으로 y 를 누르지 않게 한다.
@@ -1250,7 +1250,7 @@ func cmdDriverRollback(args []string) {
 			"노드 %s 의 %s 드라이버를 이전 버전으로 되돌립니다 — 현재 상태: %s, 이전 버전: %s. 계속하시겠습니까? [y/N]: ",
 			preview.Node, preview.Vendor, dashIfEmpty(preview.PreviousState), dashIfEmpty(preview.PreviousVersion))
 	}
-	ok, msg := confirmRollback(os.Stdin, parsed.force)
+	ok, msg := confirmAction(os.Stdin, parsed.force)
 	if !ok {
 		fmt.Fprintf(os.Stderr, "Error: %s\n", msg)
 		os.Exit(1)
@@ -1268,7 +1268,8 @@ func cmdDriverRollback(args []string) {
 	fmt.Printf("Model:              %s\n", dashIfEmpty(result.Model))
 	fmt.Printf("Previous State:     %s\n", dashIfEmpty(result.PreviousState))
 	fmt.Printf("Previous Version:   %s\n", dashIfEmpty(result.PreviousVersion))
-	fmt.Println("✓ 롤백 요청을 기록했습니다 — 상태 기계가 다음 reconcile 에서 Rollback 으로 전이합니다(kubectl get dus 로 확인)")
+	fmt.Println("✓ 롤백 요청을 기록했습니다 — 상태 기계가 다음 reconcile 에서 Rollback 으로 전이합니다")
+	fmt.Println("  거부되면 kubectl npu driver status 의 \"멈춘 이유\" 에 \"롤백 거부\" 줄이 생깁니다")
 }
 
 // cmdAllocation 은 "allocation status|switch" 서브커맨드를 나눈다.
@@ -1347,7 +1348,7 @@ func cmdAllocationSwitch(args []string) {
 	parsed, err := parseAllocationSwitchArgs(args)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		fmt.Fprintln(os.Stderr, "Usage: kubectl npu allocation switch --vendor <벤더> --to <devicePlugin|dra> [--force]")
+		fmt.Fprintln(os.Stderr, "Usage: kubectl npu allocation switch --vendor <벤더> --to <devicePlugin|dra> [--yes]")
 		os.Exit(1)
 	}
 
@@ -1364,7 +1365,7 @@ func cmdAllocationSwitch(args []string) {
 			"vendor %s 의 allocation API 선언을 %s → %s 로 바꿉니다. 계속하시겠습니까? [y/N]: ",
 			parsed.vendor, preview.Previous, preview.New)
 	}
-	ok, msg := confirmRollback(os.Stdin, parsed.force)
+	ok, msg := confirmAction(os.Stdin, parsed.force)
 	if !ok {
 		fmt.Fprintf(os.Stderr, "Error: %s\n", msg)
 		os.Exit(1)
@@ -1393,7 +1394,7 @@ type allocationSwitchArgs struct {
 	force  bool
 }
 
-// parseAllocationSwitchArgs 는 "--vendor <v> --to <devicePlugin|dra> [--force]" 를
+// parseAllocationSwitchArgs 는 "--vendor <v> --to <devicePlugin|dra> [--yes]" 를
 // 파싱한다(순수 함수). vendor·to 값 자체의 타당성은 pkg/npuctl.SwitchAllocationAPI 가
 // 확인한다 — 여기서는 필수 인자 존재만 본다.
 func parseAllocationSwitchArgs(args []string) (allocationSwitchArgs, error) {
@@ -1462,8 +1463,8 @@ type partitionApplyArgs struct {
 
 // scanFlags 는 partition apply·sharing apply·allocation switch·driver rollback 인자
 // 파서가 공유하는 최소 스캐너다 — "--flag 값" 문자열 플래그(strs), "--flag N" 정수
-// 플래그(ints), "--force" 스위치 하나를 받는다. 값이 필요한 플래그의 다음 토큰이 "--"
-// 로 시작하면 그 토큰을 값으로 삼키지 않고 즉시 에러를 낸다 — 그러지 않으면 "--profile
+// 플래그(ints), 확인 생략 스위치(--yes·-y, 옛 이름 --force)를 받는다. 값이 필요한 플래그의
+// 다음 토큰이 "-" 로 시작하면(숫자가 이어지는 음수 제외) 값으로 삼키지 않고 즉시 에러를 낸다 — 그러지 않으면 "--profile
 // --count-per-device 2 --force" 처럼 값 하나를 빠뜨린 사용자의 뒤로 밀린 "--force"가
 // 정상 플래그 자리에서 인식돼 확인 없이 통과해버린다(네 명령 모두에서 재현 가능).
 func scanFlags(args []string, strs map[string]*string, ints map[string]*int32) (force bool, err error) {
@@ -1471,14 +1472,15 @@ func scanFlags(args []string, strs map[string]*string, ints map[string]*int32) (
 		if i+1 >= len(args) {
 			return "", fmt.Errorf("%s 는 값이 필요합니다", args[i])
 		}
-		if strings.HasPrefix(args[i+1], "--") {
-			return "", fmt.Errorf("%s 는 값이 필요한데 다음 토큰이 플래그입니다(%s)", args[i], args[i+1])
+		// 음수(-1)는 값이다 — 범위 오류는 npuctl 이 원인대로 낸다.
+		if v := args[i+1]; strings.HasPrefix(v, "-") && (len(v) < 2 || v[1] < '0' || v[1] > '9') {
+			return "", fmt.Errorf("%s 는 값이 필요한데 다음 토큰이 플래그입니다(%s)", args[i], v)
 		}
 		return args[i+1], nil
 	}
 	for i := 0; i < len(args); i++ {
 		switch {
-		case args[i] == "--force":
+		case args[i] == "--yes" || args[i] == "-y" || args[i] == "--force":
 			force = true
 		case strs[args[i]] != nil:
 			v, e := requireValue(i)
@@ -1504,7 +1506,7 @@ func scanFlags(args []string, strs map[string]*string, ints map[string]*int32) (
 }
 
 // parsePartitionApplyArgs 는 "--node <n> --vendor <v> --profile <p> --count-per-device <n>
-// [--force]" 를 파싱한다(순수 함수). 네 값 모두 apply 의 대상·요청값을 이루므로 필수다 —
+// [--yes]" 를 파싱한다(순수 함수). 네 값 모두 apply 의 대상·요청값을 이루므로 필수다 —
 // vendor 를 devices 목록에서 대신 추측하지 않는다(대상 판정을 CLI 가 대신하지 않는다).
 func parsePartitionApplyArgs(args []string) (partitionApplyArgs, error) {
 	var a partitionApplyArgs
@@ -1551,7 +1553,7 @@ func cmdPartitionApply(args []string) {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		fmt.Fprintln(os.Stderr, "Usage: kubectl npu partition apply --node <노드> --vendor <벤더> "+
-			"--profile <프로파일> --count-per-device <n> [--force]")
+			"--profile <프로파일> --count-per-device <n> [--yes]")
 		os.Exit(1)
 	}
 	c := newClientOrExit()
@@ -1600,7 +1602,7 @@ func runApplyCommand(force bool, prompt func() (string, error), apply func() (ap
 		}
 		fmt.Fprint(os.Stderr, p)
 	}
-	ok, msg := confirmRollback(os.Stdin, force)
+	ok, msg := confirmAction(os.Stdin, force)
 	if !ok {
 		fmt.Fprintf(os.Stderr, "Error: %s\n", msg)
 		os.Exit(1)
@@ -1686,7 +1688,7 @@ type sharingApplyArgs struct {
 }
 
 // parseSharingApplyArgs 는 "--node <n> --vendor <v> --mode <timeSliced|mps|exclusive>
-// [--replicas <n>] [--force]" 를 파싱한다(순수 함수). --replicas 는 exclusive 에서는
+// [--replicas <n>] [--yes]" 를 파싱한다(순수 함수). --replicas 는 exclusive 에서는
 // 쓰이지 않지만(pkg/npuctl.ApplySharing 이 무시한다), 파싱 자체는 항상 받는다.
 func parseSharingApplyArgs(args []string) (sharingApplyArgs, error) {
 	var a sharingApplyArgs
@@ -1715,7 +1717,7 @@ func cmdSharingApply(args []string) {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		fmt.Fprintln(os.Stderr, "Usage: kubectl npu sharing apply --node <노드> --vendor <벤더> "+
-			"--mode <timeSliced|mps|exclusive> [--replicas <n>] [--force]")
+			"--mode <timeSliced|mps|exclusive> [--replicas <n>] [--yes]")
 		os.Exit(1)
 	}
 	c := newClientOrExit()

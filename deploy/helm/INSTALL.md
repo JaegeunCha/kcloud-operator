@@ -156,7 +156,7 @@ kubectl -n kcloud get jobs
 
 이름은 `<노드>-<벤더>` 형식이고 열은 NODE, VENDOR, STATE, CURRENT, DESIRED 입니다. 설치 Job 이 끝나면 상태가 `Idle` 로 돌아옵니다. 드라이버 설치 Job 도 `kcloud` 네임스페이스에 생깁니다. `Installing` 이 오래 유지되면 그 Job 의 로그를 확인합니다. Warboy 설치 파드가 `ContainerCreating` 에 머물고 `kubectl -n kcloud describe pod <파드>` 이벤트에 `secret "furiosa-apt-auth" not found` 가 보이거나(0.8.1), Warboy 가 `Idle` 인데 드라이버가 없고 `kubectl describe driverupgradestate <노드>-furiosa` 의 사유가 `설치 Secret … 없음` 이면(0.8.1 다음 버전) 3단계의 Secret 을 만듭니다.
 
-`kubectl npu driver status` 는 `Failed` 와 보고 전용 종점(`UnverifiedVersion`·`HostAhead`·`KernelNotAllowed`·`PassthroughReserved`) 행의 사유를 표 아래 `멈춘 이유` 절에 `<노드>/<벤더> <상태>: <사유>` 형식으로 한 줄씩 보여 줍니다. 사유가 hold 된 패키지이면 11절의 "NVIDIA 드라이버 설치가 hold 된 패키지에 막힐 때" 를 봅니다. 이 표와 절은 사람이 읽는 출력이라 형식이 바뀔 수 있으므로, 스크립트는 `kubectl npu status --json` 의 `nodes[].upgrades[].state`·`message` 를 읽습니다.
+`kubectl npu driver status` 는 `Failed` 와 보고 전용 종점(`UnverifiedVersion`·`HostAhead`·`KernelNotAllowed`·`PassthroughReserved`) 행의 사유를 표 아래 `멈춘 이유` 절에 `<노드>/<벤더> <상태>: <사유>` 형식으로 한 줄씩 보여 줍니다. 롤백이 거부된 노드는 상태가 `Idle` 로 돌아와도 같은 절에 `<노드>/<벤더> 롤백 거부: <사유>` 줄이 남습니다. 관리자 롤백(`kubectl npu driver rollback`)뿐 아니라 설치 실패·검증 시한 초과 등으로 시작된 자동 롤백이 거부돼도 생기고, 사유 앞에 관리자 요청 값이나 자동 롤백이 시작된 시각이 붙어 지난 거부와 구분됩니다. 이 줄은 롤백이 시작되거나 새 사이클이 열리면 사라집니다. 사유가 hold 된 패키지이면 11절의 "NVIDIA 드라이버 설치가 hold 된 패키지에 막힐 때" 를 봅니다. 이 표와 절은 사람이 읽는 출력이라 형식이 바뀔 수 있으므로, 스크립트는 `kubectl npu status --json` 의 `nodes[].upgrades[].state`·`message`·`rollbackRefusal` 을 읽습니다.
 
 ## 10. 확인 5 — 노드 자원 광고
 
@@ -202,7 +202,7 @@ hold 를 유지해야 하는 노드라면 드라이버가 이미 설치된 노�
 
 `upgradePolicy.autoUpgrade=false` 정책에서는 드라이버가 로드된 노드의 DriverUpgradeState 를 지워도 사이클이 열리지 않습니다. 새 DriverUpgradeState 가 로드된 버전을 채택하고 `UpgradeAvailable` 경고만 남깁니다. 다시 설치하려면 `kubectl npu driver upgrade`(트리거) 또는 `upgradePolicy.forceUpgrade` 를 씁니다. 직전 사이클이 cordon 한 채 `Failed` 로 끝났다면 operator 가 `Idle` 로 돌아올 때 자기 cordon 을 풉니다. 다른 주체가 건 cordon 은 그대로 두므로 직접 `kubectl uncordon <노드>` 로 풉니다.
 
-설치기 `v8` 이하는 점검 스크립트가 없어 점검 Job 이 `StartError` 로 끝나고, operator 는 경고 이벤트(`DriverPreflightInconclusive`)만 남긴 채 예전처럼 설치를 시도합니다. apt 목록 갱신 실패처럼 점검이 판정하지 못할 때도 같습니다.
+설치기 `v8` 이하는 점검 스크립트가 없어 점검 Job 이 `StartError` 로 끝나고, operator 는 경고 이벤트(`DriverPreflightInconclusive`)만 남긴 채 예전처럼 설치를 시도합니다. apt 목록 갱신 실패처럼 점검이 판정하지 못할 때도 같습니다. 점검 Job 이 설치기 이미지를 5분 넘게 받지 못하면(`ImagePullBackOff` 등) 설치 Job 도 같은 이미지를 받지 못하므로 노드를 cordon 하지 않고 `Failed` 로 끝나며, 이미지 태그·레지스트리·pull Secret 을 고친 뒤 DriverUpgradeState 를 지워 다시 시작합니다.
 
 ## 12. 되돌리기와 삭제
 

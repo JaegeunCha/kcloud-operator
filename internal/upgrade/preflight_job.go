@@ -1,8 +1,8 @@
 // ============================================================
 // preflight_job.go: NVIDIA 드라이버 설치 전 점검 Job 실행·판정(PreFlight 단계)
 // 상세: cordon 전에 설치기 preflight.sh 를 Job 으로 돌려 hold 된 호스트 패키지가 설치를 막는지 본다.
-//       종료 코드 3(hold 충돌)만 막고, 그 밖의 실패와 유예 시간(preflightPullGrace)을 넘긴 점검 이미지
-//       pull 실패는 판정 불가로 보고 기존 경로로 넘긴다.
+//       종료 코드 3(hold 충돌)과 유예 시간(preflightPullGrace)을 넘긴 점검 이미지 pull 실패(install Job 과 같은
+//       이미지)는 cordon 전에 막고, 그 밖의 실패는 판정 불가로 보고 기존 경로로 넘긴다.
 // 생성일: 2026-10-27 | 수정일: 2026-11-29
 // ============================================================
 
@@ -33,15 +33,14 @@ const (
 	preflightRunning preflightVerdict = iota
 	// preflightPassed 는 통과했거나 판정하지 못했다 — 기존 경로(Cordoning)로 간다.
 	preflightPassed
-	// preflightBlocked 는 hold 된 호스트 패키지가 설치를 막는다 — cordon 없이 Failed.
+	// preflightBlocked 는 hold 된 호스트 패키지나 받을 수 없는 설치 이미지가 설치를 막는다 — cordon 없이 Failed.
 	preflightBlocked
 )
 
-// preflightPullGrace 는 점검 이미지 pull 이 실패해도 판정 불가로 넘기지 않고 기다리는 시간이다. kubelet 의 pull
-// 재시도 네 번(10·20·40·80초)을 흡수한다. 점검 Job 과 install Job 은 같은 이미지를 쓰므로 일시적인 레지스트리 장애에서
-// 점검을 포기해도 설치가 빨라지지 않고 cordon 만 앞당겨진다. 잘못된 태그 같은 영구 실패는 Job 시한(600초)보다
-// 일찍 판정 불가로 넘어간다.
-const preflightPullGrace = 180 * time.Second
+// preflightPullGrace 는 점검 이미지 pull 이 실패해도 기다리는 시간이다. install Job 의 유예(installPullGrace, 5분)와
+// 같다 — 점검 Job 과 install Job 은 같은 이미지를 쓰므로(롤백 보류 중 복구 사이클은 예외) 넘기면 cordon 전에 Failed 로
+// 끝내고, install Job 보다 짧게 기다릴 이유가 없다. 잘못된 태그 같은 영구 실패는 Job 시한(600초)보다 일찍 끝난다.
+const preflightPullGrace = installPullGrace
 
 // preflightApplicable 은 이 정책에 설치 전 점검 Job 을 띄울지다. preflight.sh 는 NVIDIA 설치기의
 // apt 경로에만 있으므로 다른 벤더·설치 방식·추적 전용 정책은 점검하지 않는다.
@@ -70,7 +69,8 @@ func (m *UpgradeStateMachine) preflightInProgress(ctx context.Context, state *v1
 // runDriverPreflight 는 설치 전 점검 Job 을 만들거나 결과를 읽는다. 결과를 읽은 뒤에는 Job 을
 // 지운다 — 남겨 두면 다음 사이클이 같은 이미지·버전의 지난 결과를 다시 읽는다. 이 PreFlight 진입 전에
 // 끝난 Job(결과를 읽기 전에 종점으로 떠난 사이클의 것)도 지우고 다시 돌린다. 점검 이미지를 받지 못한 채
-// preflightPullGrace 가 지나면 Job 을 지운 뒤 판정 불가로 넘긴다. 반환 문자열은 preflightBlocked 일 때의 사유다.
+// preflightPullGrace 가 지나면 Job 을 지우고 설치를 막는다 — install Job 도 같은 이미지를 받는다. 시작 시각을 모르거나
+// 롤백 보류 중 복구 사이클이면 판정 불가로 넘긴다. 반환 문자열은 preflightBlocked 일 때의 사유다.
 func (m *UpgradeStateMachine) runDriverPreflight(
 	ctx context.Context,
 	state *v1alpha1.DriverUpgradeState,
@@ -108,15 +108,20 @@ func (m *UpgradeStateMachine) runDriverPreflight(
 		}
 		// 시작 시각을 알면 유예 시간 동안은 kubelet 의 pull 재시도를 기다린다. 모르면 기다리지 않는다.
 		var waited time.Duration
-		if started := preflightStartedAt(&job); !started.IsZero() {
+		if started := jobStartedAt(&job); !started.IsZero() {
 			waited = time.Since(started)
 			if waited < preflightPullGrace {
 				return preflightRunning, "", nil
 			}
 		}
-		// 유예가 지나도 받지 못하면 시한(600초)까지 업그레이드 슬롯을 쥐지 않고 판정 불가로 넘긴다.
+		// 유예가 지나도 받지 못하면 시한(600초)까지 업그레이드 슬롯을 쥐지 않는다. install Job 도 같은 이미지를 받으므로 cordon
+		// 전에 설치를 막는다. 시작 시각을 모르거나(waited=0) 롤백 보류 중 복구 사이클(install Job 이 이전 이미지를 쓴다)이면
+		// 종전대로 판정 불가로 넘긴다.
 		if err := m.deleteInstallJob(ctx, &job); client.IgnoreNotFound(err) != nil {
 			return preflightRunning, "", fmt.Errorf("설치 전 점검 Job 삭제 실패: %w", err)
+		}
+		if waited > 0 && state.Status.RolledBackVersion == "" {
+			return preflightBlocked, fmt.Sprintf("설치 이미지를 받지 못함(%s): %s", reason, detail), nil
 		}
 		m.Recorder.Eventf(state, corev1.EventTypeWarning, "DriverPreflightInconclusive",
 			"노드 %s 설치 전 점검 이미지를 %s 동안 받지 못함(%s): %s — 설치를 진행한다",
@@ -163,9 +168,9 @@ func imagePullFailure(reason string) bool {
 	return false
 }
 
-// preflightStartedAt 은 점검 Job 이 시작된 시각이다. Status.StartTime 이 없으면 생성 시각이고, 둘 다
-// 없으면 영(zero) 시각이다.
-func preflightStartedAt(job *batchv1.Job) time.Time {
+// jobStartedAt 은 Job 이 시작된 시각이다(설치 전 점검·install·rollback Job 의 pull 유예 기준). Status.StartTime 이
+// 없으면 생성 시각이고, 둘 다 없으면 영(zero) 시각이다.
+func jobStartedAt(job *batchv1.Job) time.Time {
 	if job.Status.StartTime != nil {
 		return job.Status.StartTime.Time
 	}

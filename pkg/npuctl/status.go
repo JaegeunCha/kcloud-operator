@@ -2,7 +2,7 @@
 // 상세: NPUClusterPolicy/DriverInstallPolicy/NodeDeviceReport/DriverUpgradeState(CR)와
 // core/v1 Node(allocatable)를 한 번에 조회해 ClusterStatus로 합친다. kubectl-npu
 // status --json 및 사람용 텍스트 출력이 공통으로 사용하는 단일 진입점이다.
-// 생성일: 2026-07-16 | 수정일: 2026-10-27
+// 생성일: 2026-07-16 | 수정일: 2026-11-29
 package npuctl
 
 import (
@@ -265,6 +265,7 @@ func buildNodeStatuses(
 			Message:           dus.Status.Message,
 			Retries:           dus.Status.Retries,
 			RolledBackVersion: dus.Status.RolledBackVersion,
+			RollbackRefusal:   dus.Status.RollbackRefusal,
 			Models:            dus.Status.ObservedModels,
 		})
 	}

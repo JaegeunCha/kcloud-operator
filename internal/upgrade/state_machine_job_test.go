@@ -908,6 +908,163 @@ func TestHandleValidatingJob_FailedExitThreeOutsideHoldContract_NoHoldCause(t *t
 	}
 }
 
+// 종료 코드 4(저장소에 요청 버전 없음)는 NVIDIA·Furiosa apt 설치기의 계약이다 — backoffLimit 를 기다리지 않고 Job 을 지운
+// 뒤 실패로 가고, 종료 메시지가 비면 기본 사유를 쓴다. 계약 밖 설치기(Tenstorrent script, NVIDIA ngc, 다른 벤더의 apt)의
+// 4 는 일반 실패처럼 재시작을 기다린다.
+func TestHandleValidatingJob_VersionUnavailableExit(t *testing.T) {
+	const msg = "저장소에 요청한 드라이버 버전 590.48.01 이 없다"
+	for _, c := range []struct {
+		name, vendor, installer, message, wantState, wantCause string
+	}{
+		{"nvidia apt", "nvidia", v1alpha1.DriverInstallerAPT, msg, v1alpha1.UpgradeStateFailed, msg},
+		{"furiosa apt", "furiosa", v1alpha1.DriverInstallerAPT, msg, v1alpha1.UpgradeStateFailed, msg},
+		{"종료 메시지 없음", "furiosa", v1alpha1.DriverInstallerAPT, "", v1alpha1.UpgradeStateFailed,
+			versionUnavailableDefaultCause},
+		{"계약 밖 설치기(script)", "tenstorrent", v1alpha1.DriverInstallerScript, msg, v1alpha1.UpgradeStateValidating,
+			"install Job 재시도 중(exit=4) — " + msg},
+		{"계약 밖 설치기(ngc)", "nvidia", v1alpha1.DriverInstallerNGC, msg, v1alpha1.UpgradeStateValidating,
+			"install Job 재시도 중(exit=4) — " + msg},
+		{"계약 밖 벤더(apt)", "rebellions", v1alpha1.DriverInstallerAPT, msg, v1alpha1.UpgradeStateValidating,
+			"install Job 재시도 중(exit=4) — " + msg},
+	} {
+		dip := makeAptJobDIP(verNew)
+		dip.Spec.Vendor, dip.Spec.Driver.Installer = c.vendor, c.installer
+		dus := makeJobDUS(v1alpha1.UpgradeStateValidating, "", verNew)
+		dus.Spec.Vendor = c.vendor
+		job := driverjob.RenderInstallJob(dip, jNode, imgNew, verNew)
+		pod := makeJobPod(job.Name, driverjob.InstallContainerName, driverjob.ExitCodeVersionUnavailable, "Error",
+			c.message, true)
+		sm := newUpgradeSMWithRecorder(dus, dip, job, pod)
+
+		if _, _, err := sm.handleValidatingJob(context.Background(), dus, dip); err != nil {
+			t.Fatalf("%s: handleValidatingJob: %v", c.name, err)
+		}
+		gone := apierrors.IsNotFound(sm.Get(context.Background(), client.ObjectKeyFromObject(job), &batchv1.Job{}))
+		if dus.Status.State != c.wantState || !strings.Contains(dus.Status.Message, c.wantCause) ||
+			gone != (c.wantState == v1alpha1.UpgradeStateFailed) {
+			t.Errorf("%s: state=%s message=%q gone=%v, want %s·%q", c.name, dus.Status.State, dus.Status.Message,
+				gone, c.wantState, c.wantCause)
+		}
+	}
+}
+
+// ── 설치 이미지를 받지 못하는 install·rollback Job ─────────────
+// 이미지를 받지 못한 install Job 은 Job 시한(30분)까지 ImagePullBackOff 로 앉아 있고 그동안 노드는 cordon 된다.
+// installPullGrace(5분)가 지나면 Job 을 지우고 실패 경로로 간다.
+
+// pullStuckValidatingSM 은 install 컨테이너가 ImagePullBackOff 로 기다리는 진행 중 install Job(started 에 시작)이 있는
+// Validating 상태 기계다.
+func pullStuckValidatingSM(dus *v1alpha1.DriverUpgradeState, dip *v1alpha1.DriverInstallPolicy,
+	started *metav1.Time) *UpgradeStateMachine {
+	job := makeInstallJob(false, false)
+	job.Status.StartTime = started
+	pod := makeWaitingPod(job, driverjob.InstallContainerName, "ImagePullBackOff", `Back-off pulling image "`+imgNew+`"`)
+	return newUpgradeSMWithRecorder(dus, dip, job, pod)
+}
+
+// installJobGone 은 install Job 이 지워졌는지다.
+func installJobGone(t *testing.T, sm *UpgradeStateMachine) bool {
+	t.Helper()
+	key := types.NamespacedName{Name: naming.InstallJobName(jVendor, jModel, jNode), Namespace: driverjob.Namespace}
+	return apierrors.IsNotFound(sm.Get(context.Background(), key, &batchv1.Job{}))
+}
+
+const pullStuckCause = "설치 이미지를 받지 못함(ImagePullBackOff): Back-off pulling image"
+
+// 유예가 지나도 받지 못하면 Job 을 지우고 installJobFailed 로 간다 — 이전 버전이 있으면 롤백, 첫 설치는 Failed.
+func TestHandleValidatingJob_InstallImagePullStuck_FailsAfterGrace(t *testing.T) {
+	started := metav1.NewTime(time.Now().Add(-installPullGrace - time.Minute))
+	for _, c := range []struct {
+		name, previous, wantState, wantHead string
+	}{
+		{"첫 설치", "", v1alpha1.UpgradeStateFailed, noRollbackHead},
+		{"업그레이드", verOld, v1alpha1.UpgradeStateRollback, "install Job 실패: 롤백 시작"},
+	} {
+		dus := makeJobDUS(v1alpha1.UpgradeStateValidating, c.previous, verNew)
+		dus.Status.PreviousVersion = c.previous
+		dip := makeAptJobDIP(verNew) // rollbackOnFailure=true
+		sm := pullStuckValidatingSM(dus, dip, &started)
+
+		if _, _, err := sm.handleValidatingJob(context.Background(), dus, dip); err != nil {
+			t.Fatalf("%s: handleValidatingJob: %v", c.name, err)
+		}
+		if dus.Status.State != c.wantState || !strings.HasPrefix(dus.Status.Message, c.wantHead) ||
+			!strings.Contains(dus.Status.Message, pullStuckCause) || !installJobGone(t, sm) {
+			t.Errorf("%s: state=%s message=%q gone=%v, want %s·%q·Job 삭제", c.name, dus.Status.State,
+				dus.Status.Message, installJobGone(t, sm), c.wantState, pullStuckCause)
+		}
+	}
+}
+
+// 유예(5분) 안이거나 Job 시작 시각을 모르면 kubelet 의 pull 재시도를 기다린다 — Job 과 상태를 그대로 둔다. 유예가 지나도
+// pull 실패가 아닌 대기 사유(이미지를 받는 중인 ContainerCreating, 재시작을 기다리는 CrashLoopBackOff)는 계속 기다린다.
+func TestHandleValidatingJob_InstallImagePullWithinGrace_KeepsWaiting(t *testing.T) {
+	inside := metav1.NewTime(time.Now().Add(-3 * time.Minute))
+	outside := metav1.NewTime(time.Now().Add(-installPullGrace - time.Minute))
+	for _, c := range []struct {
+		name    string
+		started *metav1.Time
+		reason  string
+	}{
+		{"유예 안(시작 3분 뒤)", &inside, "ImagePullBackOff"},
+		{"시작 시각 없음", nil, "ImagePullBackOff"},
+		{"유예 뒤 ContainerCreating", &outside, "ContainerCreating"},
+		{"유예 뒤 CrashLoopBackOff", &outside, "CrashLoopBackOff"},
+	} {
+		dus := makeJobDUS(v1alpha1.UpgradeStateValidating, verOld, verNew)
+		dus.Status.PreviousVersion = verOld
+		dip := makeAptJobDIP(verNew)
+		job := makeInstallJob(false, false)
+		job.Status.StartTime = c.started
+		sm := newUpgradeSMWithRecorder(dus, dip, job, makeWaitingPod(job, driverjob.InstallContainerName, c.reason, ""))
+
+		requeue, _, err := sm.handleValidatingJob(context.Background(), dus, dip)
+		if err != nil || !requeue || dus.Status.State != v1alpha1.UpgradeStateValidating || installJobGone(t, sm) {
+			t.Errorf("%s: err=%v requeue=%v state=%s gone=%v, want Validating 대기·Job 유지", c.name, err, requeue,
+				dus.Status.State, installJobGone(t, sm))
+		}
+	}
+}
+
+// rollback Job 이 이미지를 받지 못하면 다시 롤백하지 않고 Failed 로 간다 — 다음 롤백도 같은 이미지를 받는다. 롤백 없이
+// 끝나므로 failure 지표를 한 번 센다. Failed 메시지는 롤백 소진과 같이 롤백 원인(Rollback 으로 전이한 메시지)을 직전 상태로
+// 잇는다 — 그 시점 상태 메시지는 롤백 시작이라 잇지 않으면 원인이 이벤트에만 남는다.
+func TestHandleValidatingJob_RollbackImagePullStuck_FailsWithoutRollback(t *testing.T) {
+	ctx := context.Background()
+	const rollbackCause = "install Job 실패: 롤백 시작 — " + pullStuckCause // 업그레이드 Job 도 같은 이미지를 받지 못한 경우
+	dus := makeJobDUS(v1alpha1.UpgradeStateRollback, verOld, verNew)
+	dus.Status.PreviousVersion = verOld
+	dus.Status.Message = rollbackCause
+	dip := makeAptJobDIP(verNew)
+	sm := newUpgradeSMWithRecorder(dus, dip)
+	if _, _, err := sm.handleRollbackJob(ctx, dus, dip); err != nil || dus.Status.State != v1alpha1.UpgradeStateValidating {
+		t.Fatalf("handleRollbackJob: err=%v state=%s, want Validating(rollback Job 생성)", err, dus.Status.State)
+	}
+	// 만든 rollback Job 이 유예가 지나도록 이미지를 받지 못한 회차다.
+	job := installJobOf(t, sm)
+	started := metav1.NewTime(time.Now().Add(-installPullGrace - time.Minute))
+	job.Status.StartTime = &started
+	sm = newUpgradeSMWithRecorder(dus, dip, job,
+		makeWaitingPod(job, driverjob.InstallContainerName, "ImagePullBackOff", `Back-off pulling image "`+imgNew+`"`))
+	before := testutil.ToFloat64(metrics.UpgradeTotal.WithLabelValues(jVendor, "failure"))
+
+	if _, _, err := sm.handleValidatingJob(ctx, dus, dip); err != nil {
+		t.Fatalf("handleValidatingJob: %v", err)
+	}
+	if d := testutil.ToFloat64(metrics.UpgradeTotal.WithLabelValues(jVendor, "failure")) - before; d != 1 {
+		t.Errorf("failure 지표 +%v, want 1", d)
+	}
+	head, tail := "rollback Job 실패: 수동 조치 필요 — "+pullStuckCause, "직전 상태: 롤백 시작(job): "+verOld+" — "+rollbackCause
+	if dus.Status.State != v1alpha1.UpgradeStateFailed || !strings.HasPrefix(dus.Status.Message, head) ||
+		!strings.HasSuffix(dus.Status.Message, tail) || !installJobGone(t, sm) {
+		t.Errorf("state=%s message=%q gone=%v, want Failed·%q…%q·Job 삭제", dus.Status.State,
+			dus.Status.Message, installJobGone(t, sm), head, tail)
+	}
+	if !hasEvent(drainEvents(sm), "RollbackFailed") {
+		t.Error("RollbackFailed 이벤트 없음")
+	}
+}
+
 // 재시도 중이던 Job 이 시한 초과로 Failed 가 돼도 시한 초과 사유가 재시도 메시지에 가려지지 않는다.
 func TestHandleValidatingJob_FailedJobWithRetryMessageAndDeadline_KeepsBoth(t *testing.T) {
 	dus := makeJobDUS(v1alpha1.UpgradeStateValidating, "", verNew)
@@ -2016,8 +2173,7 @@ func TestCaptureJobPreviousImage_UsesPolicyImageNotResolved(t *testing.T) {
 				PreviousVersion: tc.prevVersion,
 				ResolvedImage:   resolved,
 			}}
-			captureJobPreviousImage(state, tc.pol.Spec.Driver.Image,
-				tc.pol.Spec.Driver.Installer, tc.pol.Spec.Driver.ImageVersionBaked)
+			captureJobPreviousImage(state, tc.pol)
 			if state.Status.PreviousImage != tc.want {
 				t.Fatalf("PreviousImage = %q, want %q", state.Status.PreviousImage, tc.want)
 			}
@@ -2188,6 +2344,7 @@ func TestHandleRollbackJob_ReusesOnlyJobsOfThisState(t *testing.T) {
 			dus := makeJobDUS(v1alpha1.UpgradeStateRollback, verOld, verNew)
 			dus.Status.PreviousVersion = verOld
 			dus.Status.LastTransitionTime = metav1.NewTime(time.Now().Add(c.entered))
+			dus.Status.Message = timeoutRollbackMsg
 			dip := makeAptJobDIP(verNew)
 			job := completedJob(driverjob.RenderRollbackJob(dip, jNode, imgNew, verOld), time.Now().Add(-5*time.Minute))
 			sm := newUpgradeSMWithRecorder(dus, dip, job)
@@ -2208,9 +2365,16 @@ func TestHandleRollbackJob_ReusesOnlyJobsOfThisState(t *testing.T) {
 				t.Errorf("RollbackAttempts=%d complete=%v — 재사용=%v 기대", dus.Status.RollbackAttempts,
 					jobComplete(installJobOf(t, sm)), c.reuse)
 			}
+			// 재사용·새로 만들기 모두 롤백 원인(Rollback 으로 전이한 메시지)을 Validating 메시지에 잇는다.
+			if !strings.HasSuffix(dus.Status.Message, " — "+timeoutRollbackMsg) {
+				t.Errorf("message=%q — 롤백 원인 %q 이 빠졌다", dus.Status.Message, timeoutRollbackMsg)
+			}
 		})
 	}
 }
+
+// timeoutRollbackMsg 는 검증 시한으로 Rollback 에 들어온 상태 메시지다(handleValidatingJob).
+const timeoutRollbackMsg = "검증 타임아웃(job): 롤백 시작"
 
 // 재사용 판단은 캐시 없는 읽기(APIReader)로 한다. 재부팅 뒤 handleRebooting 이 지운 Job 이 캐시에 진행 중으로 남아
 // 보일 때 캐시를 믿으면 그 Job 을 재사용해 Validating 으로 가고, Job 이 사라진 뒤 새 Job 없이 검증 시한(기본 15분)까지
@@ -2245,4 +2409,163 @@ func TestReuseDecisionReadsLiveJob(t *testing.T) {
 				dus.Status.RollbackAttempts, dus.Status.Message)
 		}
 	})
+}
+
+// Validating 의 install Job 조회도 캐시 없이 읽는다. 재부팅 뒤 Upgrading 이 옛 완료 Job 을 지우고 새 Job 을 만든 직후 캐시에
+// 옛 완료본이 남아 있으면, 그것을 믿고 재설치가 끝나기 전에 검증을 통과하거나(job) 재부팅 전 완료 시각으로 재부팅 뒤 마커를
+// fresh 로 읽어 재부팅 한도에 걸린다(reboot marker). 아래 SM 은 캐시(Client)에 옛 완료 Job, APIReader 에 새 진행 중 Job 이 있다.
+func TestValidatingReadsLiveJob(t *testing.T) {
+	ctx := context.Background()
+	done := time.Now().Add(-10 * time.Minute) // 재부팅 전에 끝난 옛 Job 의 완료 시각
+	dip := makeJobDIP(verNew, imgNew, true, true)
+	t.Run("job", func(t *testing.T) {
+		dus := makeJobDUS(v1alpha1.UpgradeStateValidating, verOld, verNew)
+		sm := newSecretGateSM(newFakeClient(nil, makeInstallJob(false, false)), newFakeClient(nil,
+			completedInstallJobAt(done), makeNDRWithDriver(true, verNew), readyDevicePluginPod()))
+
+		if _, _, err := sm.handleValidatingJob(ctx, dus, dip); err != nil {
+			t.Fatalf("handleValidatingJob: %v", err)
+		}
+		if dus.Status.State != v1alpha1.UpgradeStateValidating {
+			t.Errorf("state=%s — 캐시에만 남은 옛 완료 Job 으로 검증을 통과했다", dus.Status.State)
+		}
+	})
+	t.Run("reboot marker", func(t *testing.T) {
+		dus := makeJobDUS(v1alpha1.UpgradeStateValidating, verNew, verNew)
+		dus.Status.RebootAttempts = 1
+		sm := newSecretGateSM(newFakeClient(nil, makeInstallJob(false, false)),
+			newFakeClient(nil, rebootNDRAt(true, time.Now()), completedInstallJobAt(done)))
+
+		if sm.rebootMarkerIsFresh(ctx, dus) {
+			t.Error("캐시에만 남은 재부팅 전 Job 의 완료 시각으로 재부팅 뒤 마커를 fresh 로 읽었다")
+		}
+	})
+}
+
+// readyDevicePluginPod 는 노드의 준비된 device-plugin 파드다(validator 체인의 DevicePlugin 통과용).
+func readyDevicePluginPod() *corev1.Pod {
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: jVendor + "-device-plugin-abc", Namespace: "kube-system",
+			Labels: map[string]string{"app.kubernetes.io/name": jVendor + "-device-plugin"}},
+		Spec: corev1.PodSpec{NodeName: jNode},
+		Status: corev1.PodStatus{Conditions: []corev1.PodCondition{
+			{Type: corev1.ContainersReady, Status: corev1.ConditionTrue}}},
+	}
+}
+
+// ── 설치 기록으로 고르는 롤백 이미지(ngc·imageVersionBaked) ─────────────
+// 이미지가 버전을 담는 정책의 이전 이미지를 "새 정책 이미지의 -vN + 이전 버전" 으로 재구성하면, 빌드 개정이 버전마다
+// 다를 때 없는 이미지가 나오고(2.11.0-v1 → 2.12.0-v2 업그레이드의 롤백이 2.11.0-v2) 규칙 밖 태그는 재구성하지 못한다.
+
+// recordedT1Image 는 규칙 밖 태그(시험 이미지 …-t1-<rev>)로 2.11.0 을 설치한 기록 이미지다.
+const recordedT1Image = "reg/tt:2.11.0-t1-a1"
+
+// bakedPolicy 는 이미지에 버전이 구워진 Job 모드 script 정책이다(Tenstorrent 형태).
+func bakedPolicy(image string) *v1alpha1.DriverInstallPolicy {
+	return &v1alpha1.DriverInstallPolicy{Spec: v1alpha1.DriverInstallPolicySpec{Vendor: jVendor, Model: jModel,
+		Driver: v1alpha1.DriverSpec{Image: image, Mode: "job", Installer: v1alpha1.DriverInstallerScript, ImageVersionBaked: true}}}
+}
+
+// installRecord 는 설치 기록(lastInstalledImage·lastInstalledVersion)만 담은 DUS 다.
+func installRecord(image, version string) *v1alpha1.DriverUpgradeState {
+	return &v1alpha1.DriverUpgradeState{Status: v1alpha1.DriverUpgradeStateStatus{
+		LastInstalledImage: image, LastInstalledVersion: version}}
+}
+
+func TestPreviousImageForUsesInstallRecord(t *testing.T) {
+	for _, c := range []struct {
+		name       string
+		pol        *v1alpha1.DriverInstallPolicy
+		state      *v1alpha1.DriverUpgradeState
+		prev, want string
+	}{
+		{"baked: 기록 버전이 같으면 기록 이미지", bakedPolicy("reg/tt:2.12.0-v2"), installRecord("reg/tt:2.11.0-v1", "2.11.0"),
+			"2.11.0", "reg/tt:2.11.0-v1"},
+		{"baked: 기록이 없으면 종전 재구성", bakedPolicy("reg/tt:2.12.0-v2"), installRecord("", ""), "2.11.0", "reg/tt:2.11.0-v2"},
+		{"baked: 기록 버전이 다르면 재구성", bakedPolicy("reg/tt:2.12.0-v2"), installRecord("reg/tt:2.10.0-v1", "2.10.0"),
+			"2.11.0", "reg/tt:2.11.0-v2"},
+		{"baked: 규칙 밖 태그도 기록이면 그대로", bakedPolicy("reg/tt:2.12.0-t1-b2"), installRecord(recordedT1Image, "2.11.0"),
+			"2.11.0", recordedT1Image},
+		{"baked: 규칙 밖 태그에 기록이 없으면 재구성 실패", bakedPolicy("reg/tt:2.12.0-t1-b2"), installRecord("", ""), "2.11.0", ""},
+		{"baked: 커널 사전 컴파일 기록은 재구성", bakedPolicy("reg/tt:2.12.0-v2"),
+			installRecord("reg/tt:2.11.0-k6.8.0-90-generic-v1", "2.11.0"), "2.11.0", "reg/tt:2.11.0-v2"},
+		{"ngc: 기록 이미지", makeJobDIP(verNew, imgNew, true, true), installRecord("reg/nv:580.126.09-v15", verOld),
+			verOld, "reg/nv:580.126.09-v15"},
+		{"apt: 이미지 규칙 그대로(기록 무시)", makeAptJobDIP(verNew), installRecord("reg/other:v1", verOld), verOld, imgNew},
+		{"baked: 정책 이미지와 저장소가 다른 기록(레지스트리 이전)은 재구성", bakedPolicy("newreg/tt:2.12.0-v2"),
+			installRecord("oldreg/tt:2.11.0-v1", "2.11.0"), "2.11.0", "newreg/tt:2.11.0-v2"},
+	} {
+		if got := previousImageFor(c.state, c.pol, c.prev); got != c.want {
+			t.Errorf("%s: previousImageFor=%q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+func TestImageRepository(t *testing.T) {
+	for ref, want := range map[string]string{
+		"reg/tt:2.11.0-v1":      "reg/tt",
+		"reg:5000/tt:2.11.0-v1": "reg:5000/tt",
+		"reg:5000/tt":           "reg:5000/tt",
+		"reg/tt@sha256:0abc":    "reg/tt",
+		"tt":                    "tt",
+	} {
+		if got := imageRepository(ref); got != want {
+			t.Errorf("imageRepository(%q)=%q, want %q", ref, got, want)
+		}
+	}
+}
+
+// 검증을 마치면 그 Job 의 이미지와 버전을 이 노드의 설치 기록으로 남긴다. 기록 이미지를 쓰지 않는 정책(apt)은 버전만 남기고
+// 이미지를 비운다 — 지난 ngc 설치의 이미지가 남으면 apt → ngc 로 바꾼 뒤의 롤백이 그 이미지를 고른다.
+func TestHandleValidatingJob_RecordsInstalledImage(t *testing.T) {
+	for _, c := range []struct {
+		name      string
+		dip       *v1alpha1.DriverInstallPolicy
+		wantImage string
+	}{
+		{"ngc", makeJobDIP(verNew, imgNew, true, true), imgNew},
+		{"apt", makeAptJobDIP(verNew), ""},
+	} {
+		dus := makeJobDUS(v1alpha1.UpgradeStateValidating, verOld, verNew)
+		dus.Status.LastInstalledImage, dus.Status.LastInstalledVersion = "reg/nv:570.1-v1", "570.1" // 지난 설치의 기록
+		sm := newUpgradeSMWithRecorder(dus, c.dip, makeInstallJob(true, false), makeNDRWithDriver(true, verNew),
+			readyDevicePluginPod())
+
+		if _, _, err := sm.handleValidatingJob(context.Background(), dus, c.dip); err != nil {
+			t.Fatalf("%s: handleValidatingJob: %v", c.name, err)
+		}
+		if dus.Status.State != v1alpha1.UpgradeStateUncordoning ||
+			dus.Status.LastInstalledImage != c.wantImage || dus.Status.LastInstalledVersion != verNew {
+			t.Errorf("%s: state=%s 기록=(%q, %q), want Uncordoning·(%q, %q)", c.name, dus.Status.State,
+				dus.Status.LastInstalledImage, dus.Status.LastInstalledVersion, c.wantImage, verNew)
+		}
+	}
+}
+
+// 규칙 밖 태그(시험 이미지 …-t1-<rev>)로 설치한 노드도 롤백 이미지를 고른다 — 기록이 없으면 재구성에 실패해
+// RollbackRefused 로 끝난다. 그 기록에서 온 PreviousImage 는 검증 태그가 아니어도 reconcile 진입 정리가 지우지 않는다.
+func TestRollbackUsesRecordedImageForNonStandardTags(t *testing.T) {
+	ctx := context.Background()
+	pol := bakedPolicy("reg/tt:2.12.0-t1-b2")
+	pol.Spec.UpgradePolicy = &v1alpha1.UpgradePolicy{RollbackOnFailure: true}
+	dus := makeJobDUS(v1alpha1.UpgradeStateRollback, "2.11.0", "2.12.0")
+	dus.Status.PreviousVersion = "2.11.0"
+	dus.Status.LastInstalledImage, dus.Status.LastInstalledVersion = recordedT1Image, "2.11.0"
+	sm := newUpgradeSMWithRecorder(dus, pol)
+
+	if _, _, err := sm.handleRollbackJob(ctx, dus, pol); err != nil {
+		t.Fatalf("handleRollbackJob: %v", err)
+	}
+	if job := installJobOf(t, sm); jobContainerImage(job) != recordedT1Image || dus.Status.State != v1alpha1.UpgradeStateValidating {
+		t.Fatalf("state=%s image=%q message=%q — 기록 이미지로 롤백해야 한다", dus.Status.State, jobContainerImage(job), dus.Status.Message)
+	}
+
+	kept := makeJobDUS(v1alpha1.UpgradeStateIdle, "2.12.0", "2.12.0")
+	kept.Status.PreviousImage = recordedT1Image
+	if brokenPreviousImage(kept, pol) {
+		t.Error("Job 모드 baked 정책의 기록 이미지를 검증 태그가 아니라는 이유로 지운다")
+	}
+	if !brokenPreviousImage(kept, &v1alpha1.DriverInstallPolicy{}) {
+		t.Error("daemonset 정책의 규칙 밖 PreviousImage 는 종전대로 정리해야 한다")
+	}
 }

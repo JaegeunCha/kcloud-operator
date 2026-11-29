@@ -1,6 +1,6 @@
 // ============================================================
 // state_machine_rollback_hold_test.go: 롤백 뒤 같은 목표 재시도 보류와 롤백 보고 시험
-// 생성일: 2026-10-13 | 수정일: 2026-10-14
+// 생성일: 2026-10-13 | 수정일: 2026-11-29
 // ============================================================
 
 package upgrade
@@ -208,11 +208,9 @@ func TestRollbackHold_SelfHealSkipsAllowlistForRestoredVersion(t *testing.T) {
 	}
 }
 
-// 보류 기록은 있는데 currentVersion 이 비면 복원할 버전을 모른다. 종전처럼 정책 목표를 설치하고
-// 보류를 지운다.
-func TestRollbackHold_SelfHealWithoutCurrentVersionInstallsTarget(t *testing.T) {
+// 보류 기록은 있는데 복원한 버전(설치 기록·previousVersion)을 모르면 종전처럼 정책 목표를 설치하고 보류를 지운다.
+func TestRollbackHold_SelfHealWithoutRestoredVersionInstallsTarget(t *testing.T) {
 	dus := heldDUS()
-	dus.Status.CurrentVersion = ""
 	dip := makeJobDIP(verNew, imgNew, true, true)
 	dip.Generation = heldGen
 	sm := newUpgradeSMWithRecorder(dus, dip, makeUncordonedNode(), makeNDRWithDriver(false, verOld))
@@ -550,6 +548,43 @@ func TestHandleRollback_DaemonSetCountsRollbackOnce(t *testing.T) {
 	}
 }
 
+// 데몬셋 모드 롤백은 시도 횟수를 센 뒤 DS 패치 전에 보류 기록을 영속하고 끝에서 Validating 을 한 번 더 저장한다. 다음 pass 에
+// 캐시가 그 중간 사본(Rollback·시도 3)을 돌려주면 마지막 허용 시도를 다시 세어 한도 초과(RollbackExhausted·failure 지표·
+// quiesce 복구·라벨 제거)로 읽는다. 낡은 사본으로는 세지 않는다. 2차 pass 의 SM 은 캐시(Client)에 중간 사본, API
+// 서버(APIReader)에 Validating 이 있다.
+func TestHandleRollback_DaemonSetStaleCopyAfterStart_NoSecondCount(t *testing.T) {
+	ctx := context.Background()
+	dus := makeRollbackDUS("k8s-worker1-nvidia", "k8s-worker1", "nvidia", 2)
+	dus.Status.PreviousImage = rolledBackImage
+	dip := makeRollbackDIP("nvidia-generic", "nvidia", 3)
+	var mid *v1alpha1.DriverUpgradeState
+	api := newFakeClient(firstStatusWrite(&mid), dus, dip, makeDriverDS("nvidia", "", "reg/nv:580.142-v1"))
+	sm := &UpgradeStateMachine{Client: api, Recorder: record.NewFakeRecorder(16)}
+	if _, _, err := sm.handleRollback(ctx, dus, dip); err != nil || dus.Status.State != v1alpha1.UpgradeStateValidating {
+		t.Fatalf("1차 pass: err=%v state=%s, want Validating", err, dus.Status.State)
+	}
+	if err := api.Status().Update(ctx, dus); err != nil { // 컨트롤러의 status 저장
+		t.Fatalf("Validating 저장: %v", err)
+	}
+	stale := mid.DeepCopy()
+	sm2 := newSecretGateSM(api, newFakeClient(nil, mid, dip))
+	before := testutil.ToFloat64(metrics.UpgradeTotal.WithLabelValues("nvidia", "failure"))
+
+	if _, _, err := sm2.handleRollback(ctx, stale, dip); err != nil {
+		t.Fatalf("2차 pass: %v", err)
+	}
+	if ev := drainEvents(sm2); len(ev) != 0 {
+		t.Errorf("낡은 사본으로 이벤트를 냈다: %v", ev)
+	}
+	if stale.Status.State != v1alpha1.UpgradeStateRollback || stale.Status.RollbackAttempts != 3 {
+		t.Errorf("state=%s attempts=%d, want Rollback·3 — 낡은 사본으로 다시 셌다", stale.Status.State,
+			stale.Status.RollbackAttempts)
+	}
+	if d := testutil.ToFloat64(metrics.UpgradeTotal.WithLabelValues("nvidia", "failure")) - before; d != 0 {
+		t.Errorf("failure 지표 +%v, want 0", d)
+	}
+}
+
 // 재시도를 소진해 Failed 로 가는 경로는 롤백을 하지 않으므로 롤백 지표를 세지 않는다.
 func TestHandleRollback_DaemonSetExhaustedDoesNotCountRollback(t *testing.T) {
 	dus := makeRollbackDUS("k8s-worker1-nvidia", "k8s-worker1", "nvidia", 3)
@@ -565,5 +600,104 @@ func TestHandleRollback_DaemonSetExhaustedDoesNotCountRollback(t *testing.T) {
 	}
 	if d := testutil.ToFloat64(metrics.RollbackTotal.WithLabelValues("nvidia")) - before; d != 0 {
 		t.Errorf("롤백 지표 +%v, want 0", d)
+	}
+}
+
+// ttHeld·ttRestored 는 관리자 롤백(ttHeld → ttRestored) 뒤 보류 중인 Tenstorrent 노드의 두 버전이다.
+const (
+	ttHeld     = "2.12.0"
+	ttRestored = "2.11.0"
+)
+
+// 보류 중 자가 복구는 롤백이 복원한 버전(설치 기록)을 다시 설치한다 — NDR 에서 동기화한 currentVersion 을 쓰면 안 된다.
+// 관리자 롤백(2.12.0 → 2.11.0) 뒤 커널 갱신 재부팅으로 모듈이 내려가면 detector 가 오래된 dpkg 값(2.8.0)을 보고해
+// currentVersion 이 2.8.0 이 되고, 그 버전을 설치하면 없는 이미지(2.8.0-v2)로 ImagePullBackOff·cordon 이 이어진다.
+func TestRollbackHold_SelfHealUsesInstallRecordNotNDRVersion(t *testing.T) {
+	ctx := context.Background()
+	dus := makeJobDUS(v1alpha1.UpgradeStateIdle, "2.8.0", ttHeld) // currentVersion 은 NDR 이 보고한 낡은 값
+	dus.Status.LastTransitionTime = metav1.NewTime(time.Now().Add(-time.Minute))
+	dus.Status.RolledBackVersion, dus.Status.RolledBackGeneration = ttHeld, heldGen
+	dus.Status.PreviousVersion = ttRestored
+	dus.Status.LastInstalledImage, dus.Status.LastInstalledVersion = "reg/tt:"+ttRestored+"-v1", ttRestored
+	pol := bakedPolicy("reg/tt:2.12.0-v2")
+	pol.Generation = heldGen
+	pol.Spec.Driver.Version = ttHeld
+	pol.Spec.UpgradePolicy = &v1alpha1.UpgradePolicy{AutoUpgrade: true, RollbackOnFailure: true}
+	sm := newUpgradeSMWithRecorder(dus, pol, makeUncordonedNode(), makeNDRWithDriver(false, "2.8.0"))
+
+	if _, _, err := sm.TransitionState(ctx, dus, pol); err != nil {
+		t.Fatalf("TransitionState: %v", err)
+	}
+	if dus.Status.State != v1alpha1.UpgradeStateRequired || dus.Status.DesiredVersion != ttRestored {
+		t.Fatalf("state=%s desired=%q, want UpgradeRequired/2.11.0 — NDR 의 낡은 버전을 복원 대상으로 썼다",
+			dus.Status.State, dus.Status.DesiredVersion)
+	}
+	dus.Status.State = v1alpha1.UpgradeStateUpgrading
+	if _, _, err := sm.handleUpgradingJob(ctx, dus, pol); err != nil {
+		t.Fatalf("handleUpgradingJob: %v", err)
+	}
+	if job := installJobOf(t, sm); jobContainerImage(job) != "reg/tt:"+ttRestored+"-v1" || jobDriverVersion(job) != ttRestored {
+		t.Errorf("install Job image=%q version=%q, want 기록 이미지 reg/tt:2.11.0-v1·2.11.0",
+			jobContainerImage(job), jobDriverVersion(job))
+	}
+}
+
+// 관리자 롤백(2.12.0 → 2.11.0)이 소진으로 Failed 가 된 뒤 운영자가 2.11.0 을 손으로 설치하면 Idle 로 돌아오지만 설치 기록은
+// 롤백 전 업그레이드의 2.12.0 그대로다. 그 뒤 모듈이 내려가면 보류 중 자가 복구는 그 기록(보류 목표)이 아니라 previousVersion
+// 2.11.0 을 다시 설치한다 — 기록을 따르면 관리자가 되돌린 버전으로 돌아가고 검증 뒤 보류도 풀린다.
+func TestRollbackHold_SelfHealIgnoresRecordOfHeldTarget(t *testing.T) {
+	ctx := context.Background()
+	pol := bakedPolicy("reg/tt:" + ttHeld + "-v2")
+	pol.Generation = heldGen
+	pol.Spec.Driver.Version = ttHeld
+	pol.Spec.UpgradePolicy = &v1alpha1.UpgradePolicy{AutoUpgrade: true, RollbackOnFailure: true}
+	dus := makeJobDUS(v1alpha1.UpgradeStateFailed, ttHeld, ttRestored)
+	dus.Status.LastTransitionTime = metav1.NewTime(time.Now().Add(-time.Hour))
+	dus.Status.PreviousVersion = ttRestored
+	dus.Status.RolledBackVersion, dus.Status.RolledBackGeneration = ttHeld, heldGen
+	dus.Status.RollbackAttempts = 4
+	dus.Status.LastInstalledImage, dus.Status.LastInstalledVersion = "reg/tt:"+ttHeld+"-v2", ttHeld
+	sm := newUpgradeSMWithRecorder(dus, pol, makeUncordonedNode(), makeNDRWithDriver(true, ttRestored))
+
+	for i := 0; i < 2; i++ { // 손 복구 확인(Failed → Idle) → 보류로 Idle 유지
+		if _, _, err := sm.TransitionState(ctx, dus, pol); err != nil {
+			t.Fatalf("TransitionState: %v", err)
+		}
+	}
+	if dus.Status.State != v1alpha1.UpgradeStateIdle || dus.Status.CurrentVersion != ttRestored {
+		t.Fatalf("state=%s current=%s, want Idle·%s", dus.Status.State, dus.Status.CurrentVersion, ttRestored)
+	}
+	var ndr v1alpha1.NodeDeviceReport
+	if err := sm.Get(ctx, types.NamespacedName{Name: jNode}, &ndr); err != nil {
+		t.Fatal(err)
+	}
+	ndr.Status.Devices[0].DriverLoaded = false
+	if err := sm.Update(ctx, &ndr); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := sm.TransitionState(ctx, dus, pol); err != nil {
+		t.Fatalf("TransitionState: %v", err)
+	}
+	if dus.Status.State != v1alpha1.UpgradeStateRequired || dus.Status.DesiredVersion != ttRestored {
+		t.Errorf("state=%s desired=%q, want UpgradeRequired/%s — 보류 목표를 복원 대상으로 썼다",
+			dus.Status.State, dus.Status.DesiredVersion, ttRestored)
+	}
+}
+
+// heldRestoreVersion 은 설치 기록을 먼저 쓰고, 기록이 없거나 보류 목표 자체면 previousVersion 을 쓴다. 보류가 없으면 빈 값이다.
+func TestHeldRestoreVersion(t *testing.T) {
+	for _, c := range []struct {
+		name, held, record, previous, want string
+	}{
+		{"보류 없음", "", ttRestored, ttRestored, ""},
+		{"기록이 previousVersion 과 달라도 기록", ttHeld, ttRestored, "2.10.0", ttRestored},
+		{"기록이 보류 목표면 previousVersion", ttHeld, ttHeld, ttRestored, ttRestored},
+		{"기록 없음", ttHeld, "", ttRestored, ttRestored},
+	} {
+		dus := &v1alpha1.DriverUpgradeState{Status: v1alpha1.DriverUpgradeStateStatus{
+			RolledBackVersion: c.held, LastInstalledVersion: c.record, PreviousVersion: c.previous}}
+		if got := heldRestoreVersion(dus); got != c.want {
+			t.Errorf("%s: heldRestoreVersion=%q, want %q", c.name, got, c.want)
+		}
 	}
 }

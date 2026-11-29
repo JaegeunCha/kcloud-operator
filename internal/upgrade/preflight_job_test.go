@@ -1,7 +1,7 @@
 // ============================================================
 // preflight_job_test.go: PreFlight 설치 전 점검 Job 실행·판정 시험
-// 상세: fake client 로 점검 Job 생성·대기·통과·hold 충돌·판정 불가(옛 이미지·이미지 pull 실패와 유예 경계)·낡은 Job 과
-//       진입 전에 끝난 Job 재생성·API 오류를 본다. hold 충돌이면 노드를 cordon 하지 않고 다른 사이클의 노드 라벨도
+// 상세: fake client 로 점검 Job 생성·대기·통과·hold 충돌·판정 불가(옛 이미지)·이미지 pull 실패(유예 경계, cordon 전 Failed)·
+//       낡은 Job 과 진입 전에 끝난 Job 재생성·API 오류를 본다. hold 충돌이면 노드를 cordon 하지 않고 다른 사이클의 노드 라벨도
 //       지우지 않은 채 Failed 로 가는지 단정한다. 점검 Job 을 기다리는 회차에는 PreFlight 경고 세 개를 다시 내지 않는지,
 //       점검 Job 이 노드 커널로 고른 사전 컴파일 이미지(status.resolvedImage)를 쓰고 대기 회차에도 그 값이 갱신되는지도 본다.
 // 생성일: 2026-10-27 | 수정일: 2026-11-29
@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -29,6 +30,7 @@ import (
 
 	v1alpha1 "kcloud-operator/api/v1alpha1"
 	"kcloud-operator/internal/driverjob"
+	"kcloud-operator/internal/metrics"
 	"kcloud-operator/internal/naming"
 )
 
@@ -386,15 +388,15 @@ func TestHandlePreFlight_ImagePullBackOff_NoStartTime_Proceeds(t *testing.T) {
 	}
 }
 
-// 유예 경계(preflightPullGrace, 180초) 양쪽의 점검 Job 시작 시각이다. fake client 는 시각의 초 아래를 버리므로 먼저 초
-// 단위로 맞추고, 시험이 도는 동안 시계가 흘러도 판정이 바뀌지 않게 경계에서 1초 이상 떨어뜨린다 — 안쪽(179초 전)은
-// 올림, 바깥쪽(181초 전)은 내림이다.
+// 유예 경계(preflightPullGrace, 5분) 양쪽의 점검 Job 시작 시각이다. fake client 는 시각의 초 아래를 버리므로 먼저 초
+// 단위로 맞추고, 시험이 도는 동안 시계가 흘러도 판정이 바뀌지 않게 경계에서 1초 이상 떨어뜨린다 — 안쪽(299초 전)은
+// 올림, 바깥쪽(301초 전)은 내림이다.
 func startedJustInsideGrace() metav1.Time {
-	return metav1.NewTime(time.Now().Add(-179 * time.Second).Truncate(time.Second).Add(time.Second))
+	return metav1.NewTime(time.Now().Add(-299 * time.Second).Truncate(time.Second).Add(time.Second))
 }
 
 func startedJustOutsideGrace() metav1.Time {
-	return metav1.NewTime(time.Now().Add(-181 * time.Second).Truncate(time.Second))
+	return metav1.NewTime(time.Now().Add(-301 * time.Second).Truncate(time.Second))
 }
 
 // newStuckPreflightSM 은 점검 컨테이너가 ImagePullBackOff 로 기다리는 점검 Job 이 있는 PreFlight 상태 기계다.
@@ -412,7 +414,7 @@ func newStuckPreflightSM(mutate func(*batchv1.Job), funcs *interceptor.Funcs) (
 }
 
 // 점검 Job 이 시작된 지 preflightPullGrace 가 지나지 않았으면 pull 이 실패해도 kubelet 의 재시도를 기다린다.
-// 시작 시각은 Status.StartTime 이고, 없으면 생성 시각이다. 경계 안쪽(179초 전 시작)에서 대기한다.
+// 시작 시각은 Status.StartTime 이고, 없으면 생성 시각이다. 경계 안쪽(299초 전 시작)에서 대기한다.
 func TestHandlePreFlight_ImagePullBackOff_WithinGrace_KeepsWaiting(t *testing.T) {
 	started := startedJustInsideGrace()
 	for name, setStart := range map[string]func(*batchv1.Job){
@@ -434,31 +436,60 @@ func TestHandlePreFlight_ImagePullBackOff_WithinGrace_KeepsWaiting(t *testing.T)
 	}
 }
 
-// 유예가 지나도 pull 이 계속 실패하면 Job 을 지우고 판정 불가로 넘긴다. 이벤트에는 받지 못한 시간이 실린다.
-// 경계 바깥쪽(181초 전 시작)에서 진행한다.
-func TestHandlePreFlight_ImagePullBackOff_AfterGrace_Proceeds(t *testing.T) {
+// 유예가 지나도 pull 이 계속 실패하면 Job 을 지우고 cordon 전에 Failed 로 끝낸다 — install Job 도 같은 이미지를 받는다.
+// 롤백 보류 중 복구 사이클(RolledBackVersion 있음)은 install Job 이 점검과 다른 이미지를 쓸 수 있어 종전대로 판정 불가로
+// 넘기고, 그 이벤트에는 받지 못한 시간이 실린다. 경계 바깥쪽(301초 전 시작)이다.
+func TestHandlePreFlight_ImagePullBackOff_AfterGrace_FailsBeforeCordon(t *testing.T) {
 	started := startedJustOutsideGrace()
-	sm, dus, dip := newStuckPreflightSM(func(j *batchv1.Job) { j.Status.StartTime = &started }, nil)
-	if _, _, err := sm.handlePreFlight(context.Background(), dus, dip); err != nil {
-		t.Fatalf("handlePreFlight: %v", err)
-	}
-	if dus.Status.State != v1alpha1.UpgradeStateCordoning || !preflightGone(t, sm) {
-		t.Errorf("state=%s gone=%v, want Cordoning·Job 삭제", dus.Status.State, preflightGone(t, sm))
-	}
-	events := strings.Join(drainEvents(sm), "\n")
-	for _, want := range []string{"Warning DriverPreflightInconclusive", "받지 못함", "ImagePullBackOff"} {
-		if !strings.Contains(events, want) {
-			t.Errorf("이벤트에 %q 없음: %s", want, events)
+	t.Run("일반 사이클", func(t *testing.T) {
+		sm, dus, dip := newStuckPreflightSM(func(j *batchv1.Job) { j.Status.StartTime = &started }, nil)
+		before := testutil.ToFloat64(metrics.UpgradeTotal.WithLabelValues(jVendor, "failure"))
+		if _, _, err := sm.handlePreFlight(context.Background(), dus, dip); err != nil {
+			t.Fatalf("handlePreFlight: %v", err)
 		}
-	}
-	// 받지 못한 시간은 초 단위로 반올림해 싣는다. 181~182초가 지났으므로 3m1s 또는 3m2s 다.
-	if !regexp.MustCompile(`이미지를 3m[0-9]+s 동안 받지 못함`).MatchString(events) {
-		t.Errorf("이벤트에 3분 남짓의 경과(초 단위 반올림)가 없다: %s", events)
-	}
+		want := "설치 전 점검 실패(노드 cordon 하지 않음): 설치 이미지를 받지 못함(ImagePullBackOff): Back-off pulling image"
+		if dus.Status.State != v1alpha1.UpgradeStateFailed || !strings.HasPrefix(dus.Status.Message, want) ||
+			!preflightGone(t, sm) {
+			t.Errorf("state=%s message=%q gone=%v, want Failed·%q·Job 삭제", dus.Status.State, dus.Status.Message,
+				preflightGone(t, sm), want)
+		}
+		var node corev1.Node
+		if err := sm.Get(context.Background(), types.NamespacedName{Name: jNode}, &node); err != nil ||
+			node.Spec.Unschedulable {
+			t.Errorf("노드가 cordon 됐다(err=%v)", err)
+		}
+		if ev := drainEvents(sm); !hasEvent(ev, "Warning DriverPreflightBlocked") ||
+			hasEvent(ev, "DriverPreflightInconclusive") {
+			t.Errorf("events=%v, want DriverPreflightBlocked·판정 불가 없음", ev)
+		}
+		if d := testutil.ToFloat64(metrics.UpgradeTotal.WithLabelValues(jVendor, "failure")) - before; d != 1 {
+			t.Errorf("failure 지표 +%v, want 1", d)
+		}
+	})
+	t.Run("롤백 보류 중 복구 사이클", func(t *testing.T) {
+		sm, dus, dip := newStuckPreflightSM(func(j *batchv1.Job) { j.Status.StartTime = &started }, nil)
+		dus.Status.RolledBackVersion = verOld // 보류 목표가 남은 사이클
+		if _, _, err := sm.handlePreFlight(context.Background(), dus, dip); err != nil {
+			t.Fatalf("handlePreFlight: %v", err)
+		}
+		if dus.Status.State != v1alpha1.UpgradeStateCordoning || !preflightGone(t, sm) {
+			t.Errorf("state=%s gone=%v, want Cordoning·Job 삭제", dus.Status.State, preflightGone(t, sm))
+		}
+		events := strings.Join(drainEvents(sm), "\n")
+		for _, want := range []string{"Warning DriverPreflightInconclusive", "받지 못함", "ImagePullBackOff"} {
+			if !strings.Contains(events, want) {
+				t.Errorf("이벤트에 %q 없음: %s", want, events)
+			}
+		}
+		// 받지 못한 시간은 초 단위로 반올림해 싣는다. 301~302초가 지났으므로 5m1s 또는 5m2s 다.
+		if !regexp.MustCompile(`이미지를 5m[0-9]+s 동안 받지 못함`).MatchString(events) {
+			t.Errorf("이벤트에 5분 남짓의 경과(초 단위 반올림)가 없다: %s", events)
+		}
+	})
 }
 
-// 유예가 지난 뒤 점검 Job 삭제가 NotFound 로 실패하면 이미 지워진 것이라 그대로 진행하고, 그 밖의 오류면 오류로
-// 올린다. 오류일 때 Job 은 남고 판정 불가 이벤트는 내지 않는다 — 이벤트는 삭제가 끝난 뒤에만 낸다.
+// 유예가 지난 뒤 점검 Job 삭제가 NotFound 로 실패하면 이미 지워진 것이라 그대로 Failed 로 끝내고, 그 밖의 오류면 오류로
+// 올린다. 오류일 때 Job 은 남고 이벤트는 내지 않는다 — 판정은 삭제가 끝난 뒤에만 한다.
 func TestHandlePreFlight_ImagePullBackOff_DeleteFails(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -480,9 +511,9 @@ func TestHandlePreFlight_ImagePullBackOff_DeleteFails(t *testing.T) {
 			_, _, err := sm.handlePreFlight(context.Background(), dus, dip)
 			ev := drainEvents(sm)
 			if !tc.wantErr {
-				if err != nil || dus.Status.State != v1alpha1.UpgradeStateCordoning ||
-					!hasEvent(ev, "Warning DriverPreflightInconclusive") {
-					t.Errorf("err=%v state=%s events=%v, want 오류 없이 Cordoning·판정 불가 이벤트", err, dus.Status.State, ev)
+				if err != nil || dus.Status.State != v1alpha1.UpgradeStateFailed ||
+					!hasEvent(ev, "Warning DriverPreflightBlocked") {
+					t.Errorf("err=%v state=%s events=%v, want 오류 없이 Failed·DriverPreflightBlocked", err, dus.Status.State, ev)
 				}
 				return
 			}

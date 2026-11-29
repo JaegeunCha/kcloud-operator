@@ -1,9 +1,9 @@
 // ============================================================
-// preflightjob.go: NVIDIA 드라이버 설치 전 점검 Job 렌더러와 hold 충돌 종료 코드
+// preflightjob.go: NVIDIA 드라이버 설치 전 점검 Job 렌더러와 설치기 종료 코드(hold 충돌·요청 버전 없음)
 // 상세: install Job 과 같은 이미지·env·노드로 설치기 preflight.sh 만 실행한다(재시도 0, 600초 시한,
 //       TTL 은 정책 값과 무관하게 기본값 고정). 종료 코드 3 은 설치기 entrypoint.sh 의
-//       EXIT_HOLD_CONFLICT 와 같은 계약이다.
-// 생성일: 2026-10-27 | 수정일: 2026-10-27
+//       EXIT_HOLD_CONFLICT, 4 는 설치기의 EXIT_VERSION_UNAVAILABLE 과 같은 계약이다.
+// 생성일: 2026-10-27 | 수정일: 2026-11-29
 // ============================================================
 
 package driverjob
@@ -20,6 +20,10 @@ import (
 // 코드다. images 저장소 driver-installer/nvidia/entrypoint.sh 의 EXIT_HOLD_CONFLICT 와 같아야 한다.
 // 설치 전 점검 컨테이너와 install 컨테이너가 같은 값을 쓴다.
 const ExitCodeHostPackageConflict int32 = 3
+
+// ExitCodeVersionUnavailable 은 apt update 가 성공한 뒤에도 저장소에 요청한 드라이버 버전이 없을 때 설치기가 내는 종료
+// 코드다. images 저장소 driver-installer/nvidia·furiosa 설치기의 EXIT_VERSION_UNAVAILABLE 과 같아야 한다.
+const ExitCodeVersionUnavailable int32 = 4
 
 // PreflightContainerName 은 설치 전 점검 Job 의 컨테이너 이름이다.
 const PreflightContainerName = "driver-preflight"

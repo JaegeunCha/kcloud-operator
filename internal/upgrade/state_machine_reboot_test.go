@@ -1,23 +1,30 @@
 // ============================================================
 // state_machine_reboot_test.go: 모듈 교체(계열 전환 포함) reboot 전이 단위 테스트
-// 상세: 재부팅 트리거/완료 판정(bootID 가드), 재부팅 예산, needs-reboot 마커의 신선도 판정을
-// 검증한다.
-// 생성일: 2026-07-20 | 수정일: 2026-10-14
+// 상세: 재부팅 트리거/완료 판정(bootID 가드), 재부팅 예산, needs-reboot 마커의 신선도 판정, 지난 시도의
+// reboot Job 재생성, 캐시가 돌려준 낡은 DUS 사본으로 시도를 다시 세지 않는지를 검증한다.
+// 생성일: 2026-07-20 | 수정일: 2026-11-29
 // ============================================================
 package upgrade
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	v1alpha1 "kcloud-operator/api/v1alpha1"
 	"kcloud-operator/internal/driverjob"
+	"kcloud-operator/internal/metrics"
 	"kcloud-operator/internal/naming"
 )
 
@@ -145,6 +152,132 @@ func TestHandleRebootRequired_TriggersRebootJob(t *testing.T) {
 	var job batchv1.Job
 	if err := sm.Get(context.Background(), types.NamespacedName{Name: naming.RebootJobName(jNode), Namespace: driverjob.Namespace}, &job); err != nil {
 		t.Errorf("reboot Job 미생성: %v", err)
+	}
+}
+
+// 같은 사이클의 다음 재부팅(MaxReboots>1)에서 지난 시도의 reboot Job 이 끝난 채 남아 있으면(TTL 300초) 지우고 다음
+// pass 에 새로 만든다 — 남겨 두면 생성이 AlreadyExists 로 지나가 재부팅 없이 Rebooting 으로 가고, bootID 가 그대로라
+// 재부팅 시한 뒤 Failed 가 된다. 지우는 pass 는 시도 횟수를 세지 않는다.
+func TestHandleRebootRequired_FinishedRebootJobFromEarlierAttemptRecreated(t *testing.T) {
+	ctx := context.Background()
+	dus := makeJobDUS(v1alpha1.UpgradeStateRebootRequired, verNew, verNew) // 지금 RebootRequired 진입
+	dus.Status.RebootAttempts = 1
+	dip := makeJobDIP(verNew, imgNew, true, true)
+	dip.Spec.UpgradePolicy.MaxReboots = 2
+	old := completedJob(driverjob.RenderRebootJob(dip, jNode, imgNew), time.Now().Add(-5*time.Minute))
+	sm := newUpgradeSMWithRecorder(dus, dip, rebootNDR(true), readyNodeBootID(bootIDPre), old)
+	key := types.NamespacedName{Name: naming.RebootJobName(jNode), Namespace: driverjob.Namespace}
+
+	if _, _, err := sm.handleRebootRequired(ctx, dus, dip); err != nil {
+		t.Fatalf("1차 handleRebootRequired: %v", err)
+	}
+	if err := sm.Get(ctx, key, &batchv1.Job{}); !apierrors.IsNotFound(err) ||
+		dus.Status.State != v1alpha1.UpgradeStateRebootRequired || dus.Status.RebootAttempts != 1 {
+		t.Fatalf("state=%s attempts=%d err=%v — 지난 시도의 Job 을 지우고 세지 않아야 한다",
+			dus.Status.State, dus.Status.RebootAttempts, err)
+	}
+	if _, _, err := sm.handleRebootRequired(ctx, dus, dip); err != nil {
+		t.Fatalf("2차 handleRebootRequired: %v", err)
+	}
+	var job batchv1.Job
+	if err := sm.Get(ctx, key, &job); err != nil || jobComplete(&job) ||
+		dus.Status.State != v1alpha1.UpgradeStateRebooting || dus.Status.RebootAttempts != 2 {
+		t.Errorf("state=%s attempts=%d err=%v complete=%v — 새 reboot Job 으로 재부팅해야 한다",
+			dus.Status.State, dus.Status.RebootAttempts, err, jobComplete(&job))
+	}
+}
+
+// 지난 시도의 reboot Job 은 캐시 없이 읽는다 — API 서버에서 이미 지워진 Job 이 캐시에 남아 보여도 다시 지우느라 재부팅을
+// 미루지 않는다. 아래 SM 은 캐시(Client)에만 그 Job 이 있다.
+func TestClearFinishedRebootJob_ReadsLiveJob(t *testing.T) {
+	dus := makeJobDUS(v1alpha1.UpgradeStateRebootRequired, verNew, verNew)
+	dip := makeJobDIP(verNew, imgNew, true, true)
+	cachedOnly := completedJob(driverjob.RenderRebootJob(dip, jNode, imgNew), time.Now().Add(-5*time.Minute))
+	sm := newSecretGateSM(newFakeClient(nil), newFakeClient(nil, cachedOnly))
+
+	if cleared, err := sm.clearFinishedRebootJob(context.Background(), dus); err != nil || cleared {
+		t.Errorf("cleared=%v err=%v — 캐시에만 남은 Job 을 지난 시도의 Job 으로 읽었다", cleared, err)
+	}
+}
+
+// firstStatusWrite 는 처음 저장된 DUS status 의 사본을 *mid 에 남기는 가로채기다. 한 pass 가 중간에 영속한 사본(캐시가 그
+// pass 의 마지막 저장보다 먼저 돌려줄 수 있는 것)을 얻는 데 쓴다.
+func firstStatusWrite(mid **v1alpha1.DriverUpgradeState) *interceptor.Funcs {
+	return &interceptor.Funcs{SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object,
+		opts ...client.SubResourceUpdateOption) error {
+		err := c.SubResource(sub).Update(ctx, obj, opts...)
+		if d, ok := obj.(*v1alpha1.DriverUpgradeState); ok && err == nil && *mid == nil {
+			*mid = d.DeepCopy()
+		}
+		return err
+	}}
+}
+
+// 정상 재부팅 사이클에서 RebootTriggered(attempt 1/1)와 같은 초에 RebootLimitExceeded("재부팅 1회 후에도 …")가 나고 DUS 는
+// 그대로 Rebooting 으로 가는 경우다. 재부팅을 트리거한 pass 는 reboot Job 을 만들기 전에 시도 횟수를 영속하고 끝에서
+// Rebooting 을 한 번 더 저장한다. 다음 pass 에 캐시가 그 중간 사본(RebootRequired·시도 1)을 돌려주면 다시 세어 한도를
+// 넘는다 — Failed 저장은 resourceVersion 충돌로 버려지고 경고만 남는다. 낡은 사본으로는 세지 않는다(이벤트·지표·전이 없음).
+// 2차 pass 의 SM 은 캐시(Client)에 중간 사본, API 서버(APIReader)에 Rebooting 이 있다.
+func TestHandleRebootRequired_StaleCopyAfterTrigger_NoSecondCount(t *testing.T) {
+	ctx := context.Background()
+	dus := makeJobDUS(v1alpha1.UpgradeStateRebootRequired, verNew, verNew)
+	dip := makeJobDIP(verNew, imgNew, true, true)
+	var mid *v1alpha1.DriverUpgradeState
+	api := newFakeClient(firstStatusWrite(&mid), dus, dip, rebootNDR(true), readyNodeBootID(bootIDPre))
+	sm := &UpgradeStateMachine{Client: api, Recorder: record.NewFakeRecorder(16)}
+	if _, _, err := sm.handleRebootRequired(ctx, dus, dip); err != nil || dus.Status.State != v1alpha1.UpgradeStateRebooting {
+		t.Fatalf("1차 pass: err=%v state=%s, want Rebooting", err, dus.Status.State)
+	}
+	if err := api.Status().Update(ctx, dus); err != nil { // 컨트롤러의 status 저장
+		t.Fatalf("Rebooting 저장: %v", err)
+	}
+	stale := mid.DeepCopy()
+	sm2 := newSecretGateSM(api, newFakeClient(nil, mid, dip, rebootNDR(true), readyNodeBootID(bootIDPre)))
+
+	if _, _, err := sm2.handleRebootRequired(ctx, stale, dip); err != nil {
+		t.Fatalf("2차 pass: %v", err)
+	}
+	if ev := drainEvents(sm2); len(ev) != 0 {
+		t.Errorf("낡은 사본으로 이벤트를 냈다: %v", ev)
+	}
+	if stale.Status.State != v1alpha1.UpgradeStateRebootRequired || stale.Status.RebootAttempts != 1 {
+		t.Errorf("state=%s attempts=%d, want RebootRequired·1 — 낡은 사본으로 다시 셌다", stale.Status.State,
+			stale.Status.RebootAttempts)
+	}
+	if v := testutil.ToFloat64(metrics.UpgradeState.WithLabelValues(jNode, jVendor, v1alpha1.UpgradeStateFailed)); v != 0 {
+		t.Errorf("Failed 상태 지표=%v, want 0", v)
+	}
+	// 그 pass 의 status 저장은 충돌로 버려지고 API 서버의 DUS 는 Rebooting 이다.
+	if err := api.Status().Update(ctx, stale); !apierrors.IsConflict(err) {
+		t.Errorf("낡은 사본 저장 err=%v, want 충돌", err)
+	}
+	var live v1alpha1.DriverUpgradeState
+	if err := api.Get(ctx, client.ObjectKeyFromObject(dus), &live); err != nil || live.Status.State != v1alpha1.UpgradeStateRebooting {
+		t.Errorf("API 서버 DUS state=%s err=%v, want Rebooting", live.Status.State, err)
+	}
+}
+
+// DUS 를 캐시 없이 읽지 못하면 사본이 신선한지 모르므로 세지 않고 오류로 올린다.
+func TestHandleRebootRequired_LiveReadFails_DoesNotCount(t *testing.T) {
+	dus := makeJobDUS(v1alpha1.UpgradeStateRebootRequired, verNew, verNew)
+	dip := makeJobDIP(verNew, imgNew, true, true)
+	errGet := errors.New("DUS 조회 실패(시험)")
+	reader := newFakeClient(&interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey,
+		obj client.Object, opts ...client.GetOption) error {
+		if _, isDUS := obj.(*v1alpha1.DriverUpgradeState); isDUS {
+			return errGet
+		}
+		return c.Get(ctx, key, obj, opts...)
+	}})
+	sm := newSecretGateSM(reader, newFakeClient(nil, dus, dip, rebootNDR(true), readyNodeBootID(bootIDPre)))
+
+	if _, _, err := sm.handleRebootRequired(context.Background(), dus, dip); !errors.Is(err, errGet) {
+		t.Errorf("err=%v, want %v", err, errGet)
+	}
+	if ev := drainEvents(sm); dus.Status.State != v1alpha1.UpgradeStateRebootRequired || dus.Status.RebootAttempts != 0 ||
+		len(ev) != 0 {
+		t.Errorf("state=%s attempts=%d events=%v, want RebootRequired·0·이벤트 없음", dus.Status.State,
+			dus.Status.RebootAttempts, ev)
 	}
 }
 

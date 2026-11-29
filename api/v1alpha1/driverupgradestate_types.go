@@ -147,6 +147,15 @@ type DriverUpgradeStateStatus struct {
 	// PreviousImage는 롤백 시 복구할 이전 드라이버 컨테이너 이미지 전체 레퍼런스입니다.
 	// 빌드 접미사를 포함한 원본 이미지를 그대로 보존하기 위해 태그 치환 대신 원본 이미지를 저장합니다.
 	PreviousImage string `json:"previousImage,omitempty"`
+	// LastInstalledImage 는 이 노드에서 마지막으로 검증까지 마친 install·rollback Job 의 이미지다(Job 모드의 ngc·
+	// imageVersionBaked 정책만 기록하고 그 밖에는 빈 값). 되돌릴 버전이 LastInstalledVersion 과 같고 저장소가 정책
+	// 이미지와 같으면 이 이미지로 롤백한다 — 새 정책 이미지에서 이전 버전 태그를 재구성하면 빌드 개정이 달라 없는 이미지가
+	// 나오거나 규칙 밖 태그는 재구성하지 못한다.
+	// +optional
+	LastInstalledImage string `json:"lastInstalledImage,omitempty"`
+	// LastInstalledVersion 은 이 노드에서 마지막으로 설치·검증한 드라이버 버전이다(LastInstalledImage 가 있으면 그 이미지의 버전).
+	// +optional
+	LastInstalledVersion string `json:"lastInstalledVersion,omitempty"`
 	// ResolvedImage는 정책 기준으로 고른 설치 이미지입니다 — kernelImages 에 노드 커널의 검증된
 	// 항목이 있으면 그 이미지, 없고 kernelImageBuildRevision 이 있으면 태그 규약으로 조립한
 	// 이미지, 둘 다 아니면 driver.image 입니다. install Job 에만 실립니다(mode=job).
@@ -181,6 +190,11 @@ type DriverUpgradeStateStatus struct {
 	// 어떤 제품이 섞여 있는지 여기서 읽는다 — 값을 지어내지 않고 관측만 옮긴다.
 	// +optional
 	ObservedModels []string `json:"observedModels,omitempty"`
+	// RollbackRefusal 은 마지막 롤백이 시작되지 못한 사유다(되돌릴 이전 버전·이미지 없음). 앞에 거부된 롤백(관리자 요청 값,
+	// 자동 롤백이면 Rollback 진입 시각)을 붙인다. Failed 를 거쳐 Idle 로 돌아와도 남아 `kubectl npu driver status` 에 보이고,
+	// 롤백이 시작되거나 새 사이클이 열리면 지운다.
+	// +optional
+	RollbackRefusal string `json:"rollbackRefusal,omitempty"`
 	// ConsumedRollbackRequest 는 마지막으로 받아들인 관리자 롤백 요청(어노테이션 값, RFC3339)이다.
 	// 어노테이션 제거가 실패해 남아 있어도 같은 값은 다시 받아들이지 않는다 — 제거 재시도가 Idle·Failed 로
 	// 돌아간 뒤까지 미뤄지면 오래된 요청이 새 롤백을 시작하던 결함을 막는다.

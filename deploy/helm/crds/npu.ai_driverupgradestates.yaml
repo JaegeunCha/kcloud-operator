@@ -94,6 +94,17 @@ spec:
                   업그레이드 사이클에 들어가면 nil 로 되돌린다. 디바운스 기준이며 다른 목적과 공유하지 않는다.
                 format: date-time
                 type: string
+              lastInstalledImage:
+                description: |-
+                  LastInstalledImage 는 이 노드에서 마지막으로 검증까지 마친 install·rollback Job 의 이미지다(Job 모드의 ngc·
+                  imageVersionBaked 정책만 기록하고 그 밖에는 빈 값). 되돌릴 버전이 LastInstalledVersion 과 같고 저장소가 정책
+                  이미지와 같으면 이 이미지로 롤백한다 — 새 정책 이미지에서 이전 버전 태그를 재구성하면 빌드 개정이 달라 없는 이미지가
+                  나오거나 규칙 밖 태그는 재구성하지 못한다.
+                type: string
+              lastInstalledVersion:
+                description: LastInstalledVersion 은 이 노드에서 마지막으로 설치·검증한 드라이버 버전이다(LastInstalledImage
+                  가 있으면 그 이미지의 버전).
+                type: string
               lastTransitionTime:
                 description: LastTransitionTime은 마지막 상태 전환 시각입니다.
                 format: date-time
@@ -181,6 +192,12 @@ spec:
                   같은 목표의 재시도는 RolledBackVersion 이 막습니다.
                 format: int32
                 type: integer
+              rollbackRefusal:
+                description: |-
+                  RollbackRefusal 은 마지막 롤백이 시작되지 못한 사유다(되돌릴 이전 버전·이미지 없음). 앞에 거부된 롤백(관리자 요청 값,
+                  자동 롤백이면 Rollback 진입 시각)을 붙인다. Failed 를 거쳐 Idle 로 돌아와도 남아 `kubectl npu driver status` 에 보이고,
+                  롤백이 시작되거나 새 사이클이 열리면 지운다.
+                type: string
               rolledBackGeneration:
                 description: RolledBackGeneration 은 롤백을 시작할 때의 DriverInstallPolicy
                   metadata.generation 이다.

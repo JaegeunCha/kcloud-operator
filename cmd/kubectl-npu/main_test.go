@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -1018,7 +1019,8 @@ func TestPrintDriverStatusText_멈춘이유(t *testing.T) {
 }
 
 // TestInstallDocMatchesStoppedDetails 는 설치 문서(deploy/helm/INSTALL.md)가 driver status 표 아래 절을 지금 출력과
-// 같은 이름·줄 형식으로 설명하고 스크립트에 --json 을 권하는지 본다 — 절 이름이나 줄 형식을 바꾸면 문서도 함께 고친다.
+// 같은 이름·줄 형식으로 설명하고, 롤백 거부 줄의 대상·앞머리·수명과 스크립트용 --json 을 안내하는지 본다 — 절 이름이나
+// 줄 형식을 바꾸면 문서도 함께 고친다.
 func TestInstallDocMatchesStoppedDetails(t *testing.T) {
 	raw, err := os.ReadFile("../../deploy/helm/INSTALL.md")
 	if err != nil {
@@ -1027,12 +1029,15 @@ func TestInstallDocMatchesStoppedDetails(t *testing.T) {
 	out := captureStdout(t, func() {
 		printStoppedDetails(stoppedUpgradeLines(&npuctl.ClusterStatus{Nodes: []npuctl.NodeStatus{
 			{Name: "n1", Upgrades: []npuctl.UpgradeStatus{{Vendor: "furiosa", State: "KernelNotAllowed", Message: "사유"}}},
+			{Name: "n2", Upgrades: []npuctl.UpgradeStatus{{Vendor: "tenstorrent", State: "Idle", RollbackRefusal: "사유"}}},
 		}}))
 	})
-	if !strings.Contains(out, "멈춘 이유:\n  n1/furiosa KernelNotAllowed: 사유\n") {
+	if !strings.Contains(out, "멈춘 이유:\n  n1/furiosa KernelNotAllowed: 사유\n  n2/tenstorrent 롤백 거부: 사유\n") {
 		t.Fatalf("출력 형식이 문서 설명과 다르다: %q", out)
 	}
-	for _, want := range []string{"`멈춘 이유`", "`<노드>/<벤더> <상태>: <사유>`", "kubectl npu status --json"} {
+	for _, want := range []string{"`멈춘 이유`", "`<노드>/<벤더> <상태>: <사유>`", "`<노드>/<벤더> 롤백 거부: <사유>`",
+		"자동 롤백이 거부돼도", "관리자 요청 값이나 자동 롤백이 시작된 시각", "새 사이클이 열리면 사라집니다",
+		"kubectl npu status --json", "`rollbackRefusal`"} {
 		if !strings.Contains(string(raw), want) {
 			t.Errorf("INSTALL.md 에 %q 가 없다 — driver status 설명이 출력과 어긋난다", want)
 		}
@@ -1204,7 +1209,7 @@ func TestParseDriverRollbackArgs_Force생략기본값false(t *testing.T) {
 	}
 }
 
-// errReader 는 항상 에러를 내는 io.Reader — confirmRollback(force=true) 가 in 을 전혀
+// errReader 는 항상 에러를 내는 io.Reader — confirmAction(skip=true) 가 in 을 전혀
 // 읽지 않는다는 것을 증명하는 데 쓴다(읽었다면 이 에러가 나야 한다).
 type errReader struct{}
 
@@ -1213,7 +1218,7 @@ func (errReader) Read([]byte) (int, error) { return 0, fmt.Errorf("읽으면 안
 // TestConfirmRollback_Force면리더를읽지않고통과 는 force=true 면 in 을 전혀 읽지 않고도
 // 바로 통과하는지 본다 — 비대화식(스크립트·사고 대응) 경로가 항상 있어야 한다는 계약.
 func TestConfirmRollback_Force면리더를읽지않고통과(t *testing.T) {
-	ok, msg := confirmRollback(errReader{}, true)
+	ok, msg := confirmAction(errReader{}, true)
 	if !ok || msg != "" {
 		t.Errorf("force=true 면 (true, \"\") 여야 하는데 got (%v, %q)", ok, msg)
 	}
@@ -1223,25 +1228,80 @@ func TestConfirmRollback_Force면리더를읽지않고통과(t *testing.T) {
 // 무관)면 통과하는지 본다.
 func TestConfirmRollback_y입력이면통과(t *testing.T) {
 	for _, in := range []string{"y\n", "Y\n", "yes\n", "YES\n", "  y  \n"} {
-		ok, msg := confirmRollback(strings.NewReader(in), false)
+		ok, msg := confirmAction(strings.NewReader(in), false)
 		if !ok || msg != "" {
 			t.Errorf("입력 %q 는 통과해야 하는데 got (%v, %q)", in, ok, msg)
 		}
 	}
 }
 
-// TestConfirmRollback_다른입력이면거절_force안내 는 y/yes 가 아닌 입력(빈 입력 포함)이면
-// 거절하고, 그 메시지가 반드시 "--force" 를 언급하는지 본다 — 대화식만으로는 스크립트가
+// TestConfirmRollback_다른입력이면거절_yes안내 는 y/yes 가 아닌 입력(빈 입력 포함)이면
+// 거절하고, 그 메시지가 반드시 생략 플래그 "--yes" 를 언급하는지 본다 — 대화식만으로는 스크립트가
 // 못 쓰고 시험도 약해진다.
-func TestConfirmRollback_다른입력이면거절_force안내(t *testing.T) {
+func TestConfirmRollback_다른입력이면거절_yes안내(t *testing.T) {
 	for _, in := range []string{"n\n", "no\n", "", "\n"} {
-		ok, msg := confirmRollback(strings.NewReader(in), false)
+		ok, msg := confirmAction(strings.NewReader(in), false)
 		if ok {
 			t.Errorf("입력 %q 는 거절해야 하는데 통과함", in)
 		}
-		if !strings.Contains(msg, "--force") {
-			t.Errorf("입력 %q 의 거절 메시지가 --force 를 안내하지 않음: %q", in, msg)
+		if !strings.Contains(msg, "--yes") {
+			t.Errorf("입력 %q 의 거절 메시지가 --yes 를 안내하지 않음: %q", in, msg)
 		}
+	}
+}
+
+// TestConfirmSkipFlags 는 확인 명령 넷이 upgrade·toggle 과 같은 --yes·-y 로 확인을 생략하고 옛 이름 --force 도
+// 같은 뜻으로 받는지, 도움말이 네 명령에 [--yes] 와 옛 이름을 안내하는지 본다.
+func TestConfirmSkipFlags(t *testing.T) {
+	parsers := map[string]func(skip string) (bool, error){
+		"driver rollback": func(f string) (bool, error) {
+			a, err := parseDriverRollbackArgs([]string{"--node", "n1", f})
+			return a.force, err
+		},
+		"allocation switch": func(f string) (bool, error) {
+			a, err := parseAllocationSwitchArgs([]string{"--vendor", "nvidia", "--to", "dra", f})
+			return a.force, err
+		},
+		"partition apply": func(f string) (bool, error) {
+			a, err := parsePartitionApplyArgs([]string{"--node", "n1", "--vendor", "nvidia", "--profile", "1g.6gb",
+				"--count-per-device", "2", f})
+			return a.force, err
+		},
+		"sharing apply": func(f string) (bool, error) {
+			a, err := parseSharingApplyArgs([]string{"--node", "n1", "--vendor", "nvidia", "--mode", "mps",
+				"--replicas", "3", f})
+			return a.force, err
+		},
+	}
+	usage := captureStdout(t, printUsage)
+	for name, parse := range parsers {
+		for _, f := range []string{"--yes", "-y", "--force"} {
+			if skip, err := parse(f); err != nil || !skip {
+				t.Errorf("%s %s: skip=%v err=%v, want 확인 생략", name, f, skip, err)
+			}
+		}
+		if !regexp.MustCompile(`kubectl npu ` + name + ` [^\n]*\[--yes\]`).MatchString(usage) {
+			t.Errorf("도움말의 %s 줄에 [--yes] 가 없다", name)
+		}
+	}
+	if strings.Count(usage, "[--force]") != 1 || !strings.Contains(usage, "옛 이름 --force") {
+		t.Errorf("도움말: [--force] 는 upgrade(drain 강제)에만, 네 확인 명령은 옛 이름 안내만 있어야 한다:\n%s", usage)
+	}
+	// -y 도 --force 처럼 값 자리에 오면 값으로 삼키지 않고 거부한다.
+	if _, err := parseDriverRollbackArgs([]string{"--node", "n1", "--vendor", "-y"}); err == nil {
+		t.Error("--vendor -y 를 벤더 이름으로 받았다")
+	}
+}
+
+// 정수 플래그 자리의 음수(-1)는 플래그가 아니라 값이다 — "다음 토큰이 플래그" 로 거절하면 원인(범위 밖 값)과 다른 문구가 나온다.
+func TestScanFlags_NegativeNumberIsValue(t *testing.T) {
+	a, err := parseSharingApplyArgs([]string{"--node", "n1", "--vendor", "nvidia", "--mode", "mps", "--replicas", "-1"})
+	if err != nil || a.replicas != -1 {
+		t.Errorf("replicas=%d err=%v, want -1·오류 없음", a.replicas, err)
+	}
+	if _, err := parsePartitionApplyArgs([]string{"--node", "n1", "--vendor", "nvidia", "--profile", "-",
+		"--count-per-device", "2"}); err == nil {
+		t.Error("숫자가 아닌 - 로 시작하는 토큰을 값으로 받았다")
 	}
 }
 
@@ -1689,11 +1749,11 @@ func TestParseToggleArgs(t *testing.T) {
 }
 
 func TestConfirmAction_생략플래그이름을안내(t *testing.T) {
-	ok, msg := confirmAction(strings.NewReader("n\n"), false, "--yes")
+	ok, msg := confirmAction(strings.NewReader("n\n"), false)
 	if ok || !strings.Contains(msg, "--yes") {
 		t.Fatalf("got ok=%v msg=%q", ok, msg)
 	}
-	if ok, _ := confirmAction(errReader{}, true, "--yes"); !ok {
+	if ok, _ := confirmAction(errReader{}, true); !ok {
 		t.Fatal("skip=true 면 읽지 않고 통과해야 한다")
 	}
 }
@@ -1702,7 +1762,7 @@ func TestConfirmAction_생략플래그이름을안내(t *testing.T) {
 // 아무것도 보내지 않은 경우(EOF)를 다룬다 — 읽을 줄이 없다는 것과 "n" 을 구분하지 않고
 // 똑같이 거절한다: 입력이 없으면 안전한 쪽(거절)으로 fail 하는 계약.
 func TestConfirmAction_비대화식입력없음이면거절(t *testing.T) {
-	ok, msg := confirmAction(strings.NewReader(""), false, "--yes")
+	ok, msg := confirmAction(strings.NewReader(""), false)
 	if ok {
 		t.Fatal("EOF(입력 없음)인데 통과했다")
 	}

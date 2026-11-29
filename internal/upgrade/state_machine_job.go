@@ -35,9 +35,10 @@ func isJobMode(policy *v1alpha1.DriverInstallPolicy) bool {
 	return policy != nil && policy.Spec.Driver.Mode == "job"
 }
 
-// liveReader 는 캐시를 거치지 않는 읽기 경로다(APIReader, 없으면 캐시 Client). install·rollback Job 의 재사용
-// 판단이 쓴다 — 방금 지운 Job(재부팅 뒤 handleRebooting 의 삭제 등)이 캐시에 진행 중으로 남아 보이면 그 Job 을
-// 재사용하고, Job 이 사라진 뒤에는 새 Job 없이 검증 시한까지 기다린다.
+// liveReader 는 캐시를 거치지 않는 읽기 경로다(APIReader, 없으면 캐시 Client). install·rollback·reboot Job 의 재사용
+// 판단과 Validating 의 install Job 조회(Job 상태·재부팅 마커 판정)가 쓴다 — 방금 지운 Job(재부팅 뒤 handleRebooting 의
+// 삭제 등)이 캐시에 남아 보이면 그 Job 을 재사용하거나 그 Job 의 결과로 검증·재부팅을 판정한다. 시도 횟수를 세기 전의
+// DUS 신선도 확인(staleCopy)도 쓴다.
 func (m *UpgradeStateMachine) liveReader() client.Reader {
 	if m.APIReader != nil {
 		return m.APIReader
@@ -140,11 +141,11 @@ func (m *UpgradeStateMachine) handleUpgradingJob(
 	desiredImage, desiredVersion := installTargetOf(state, policy)
 
 	// 업그레이드 착수 시점에 rollback 대상(이전 버전 이미지)을 캡처한다. Job 모드는 상주
-	// DS 가 없어 이전 이미지를 읽을 소스가 없으므로, DIP image 의 variant 접미사 + PreviousVersion
-	// 으로 검증된 build tag 를 재구성해 저장한다. 재구성 불가 시 빈 값 유지 → rollback 은 Failed(안전).
-	// 재구성의 입력은 desiredImage(= status.resolvedImage)가 아니라 policy.Spec.Driver.Image 다 —
-	// 아래 handleRollbackJob 의 재구성과 같은 입력을 써야 두 자리가 갈리지 않는다.
-	captureJobPreviousImage(state, policy.Spec.Driver.Image, policy.Spec.Driver.Installer, policy.Spec.Driver.ImageVersionBaked)
+	// DS 가 없어 이전 이미지를 읽을 소스가 없으므로, previousImageFor 로 고른다(ngc·baked 는 이 노드의
+	// 설치 기록, 그 밖에는 DIP image 의 variant 접미사 + PreviousVersion 재구성). 고르지 못하면 빈 값 유지
+	// → rollback 은 Failed(안전). 재구성의 입력은 desiredImage(= status.resolvedImage)가 아니라
+	// policy.Spec.Driver.Image 다 — 아래 handleRollbackJob 과 같은 함수를 써야 두 자리가 갈리지 않는다.
+	captureJobPreviousImage(state, policy)
 
 	// 롤백 보류 중 복구 사이클과 롤백 사이클의 재부팅 뒤 재진입은 보류 목표가 아니라 되돌린 버전을
 	// 설치한다. resolvedImage 는 정책 목표로 고른 이미지라 쓰지 않고 롤백과 같은 이전 이미지를 쓴다.
@@ -221,9 +222,11 @@ func (m *UpgradeStateMachine) handleValidatingJob(
 	}
 
 	// ─── 1. Job 상태 판정 ───
+	// 캐시 없이 읽는다(liveReader). Upgrading 이 방금 지우고 다시 만든 Job 의 옛 완료본이 캐시에 남아 보이면 재설치가
+	// 끝나기 전에 그 결과로 검증을 통과한다. 이 상태 진입 전에 끝난 Job 은 거르지 않는다 — Upgrading 이 재사용한 Job 이 그렇다.
 	jobName := naming.InstallJobName(state.Spec.Vendor, state.Spec.Model, state.Spec.NodeName)
 	var job batchv1.Job
-	err := m.Get(ctx, types.NamespacedName{Name: jobName, Namespace: driverjob.Namespace}, &job)
+	err := m.liveReader().Get(ctx, types.NamespacedName{Name: jobName, Namespace: driverjob.Namespace}, &job)
 	jobFound := err == nil
 	if err != nil && !apierrors.IsNotFound(err) {
 		return false, 0, fmt.Errorf("install Job 조회 실패: %w", err)
@@ -306,15 +309,23 @@ func (m *UpgradeStateMachine) handleValidatingJob(
 
 	// ─── 4. 모든 validator 통과 → 검증 성공 ───
 	state.Status.CurrentVersion = state.Status.DesiredVersion
+	// 이 노드가 이 버전을 설치한 이미지를 남긴다 — 다음 사이클의 롤백 대상 이미지(previousImageFor)가 쓴다. 기록을 쓰지
+	// 않는 정책은 이미지를 비운다: 설치기를 바꾼 뒤(apt → ngc) 다른 설치기의 이미지로 롤백하지 않게 한다.
+	state.Status.LastInstalledImage = ""
+	if recordedImagePolicy(policy) {
+		state.Status.LastInstalledImage = jobContainerImage(&job)
+	}
+	state.Status.LastInstalledVersion = state.Status.DesiredVersion
 	m.Recorder.Eventf(state, corev1.EventTypeNormal, "UpgradeValidated",
 		"노드 %s 드라이버 검증 성공(job): %s", state.Spec.NodeName, state.Status.DesiredVersion)
 	return m.transitionTo(state, v1alpha1.UpgradeStateUncordoning, "검증 성공(job)", 0)
 }
 
 // handleUnfinishedInstallJob 은 끝나지 않은 install Job 을 본다. Failed 조건이면(backoffLimit 소진·
-// activeDeadlineSeconds 초과) 실패로 마무리한다. NVIDIA apt 설치기가 hold 충돌(종료 코드 3)로 끝냈으면 OnFailure
-// 재시작을 기다리지 않고 Job 을 지운 뒤 실패로 마무리한다 — 같은 hold 에 다시 막힌다. 그 밖에는 직전
-// 시도의 실패 사유를 남기고 완료를 기다린다. 끝난 Job 은 파드를 조회하지 않으므로 여기로 오지 않는다.
+// activeDeadlineSeconds 초과) 실패로 마무리한다. 설치기가 계약 종료 코드(contractExitCause: hold 충돌, 저장소에 요청 버전
+// 없음)로 끝냈거나 설치 이미지를 installPullGrace 넘게 받지 못하면 OnFailure 재시작·Job 시한을 기다리지 않고 Job 을 지운
+// 뒤 실패로 마무리한다 — 기다려도 같은 결과다. rollback Job 이 이미지를 받지 못하면 다시 롤백하지 않고 Failed 다. 그 밖에는
+// 직전 시도의 실패 사유를 남기고 완료를 기다린다. 끝난 Job 은 파드를 조회하지 않으므로 여기로 오지 않는다.
 func (m *UpgradeStateMachine) handleUnfinishedInstallJob(
 	ctx context.Context,
 	state *v1alpha1.DriverUpgradeState,
@@ -327,22 +338,65 @@ func (m *UpgradeStateMachine) handleUnfinishedInstallJob(
 	}
 	switch {
 	case jobFailed(job):
-		return m.installJobFailed(ctx, state, policy, job, term)
-	// 종료 코드 3 = hold 충돌은 NVIDIA apt 설치기(점검 대상 정책)만의 계약이다. 그 밖의 3 은 아래 일반 실패로 다룬다.
-	case term.found && term.exitCode == driverjob.ExitCodeHostPackageConflict && preflightApplicable(policy):
-		if err := m.deleteInstallJob(ctx, job); client.IgnoreNotFound(err) != nil {
-			return false, 0, fmt.Errorf("hold 충돌 install Job 삭제 실패: %w", err)
-		}
-		requeue, after, err := m.installJobFailed(ctx, state, policy, job, term)
-		// 지운 Job 이 캐시에 남아 있으면 롤백이 그것을 진행 중인 롤백 Job 으로 읽는다. 캐시가 따라올 시간을 준다.
-		if err == nil && state.Status.State == v1alpha1.UpgradeStateRollback {
-			after = installJobRecheckDelay
-		}
-		return requeue, after, err
+		return m.installJobFailed(ctx, state, policy, term, installFailureCause(state, policy, job, term))
+	// 계약 밖 정책의 같은 종료 코드(ngc 의 3 등)는 아래 일반 실패로 다룬다.
+	case term.found && contractExitCause(policy, term.exitCode) != "":
+		return m.stopInstallJob(ctx, state, policy, job, term, installFailureCause(state, policy, job, term))
 	}
-	m.noteInstallRetry(state, term)
-	logf.FromContext(ctx).Info("install Job 진행 중 — 완료 대기", "job", job.Name)
-	return true, 10 * time.Second, nil
+	pull, err := m.installImageNotPulled(ctx, job)
+	if err != nil {
+		return false, 0, fmt.Errorf("install Job 파드 조회 실패: %w", err)
+	}
+	switch {
+	case pull == "":
+		m.noteInstallRetry(state, term)
+		logf.FromContext(ctx).Info("install Job 진행 중 — 완료 대기", "job", job.Name)
+		return true, 10 * time.Second, nil
+	case state.Status.RollbackAttempts > 0:
+		// 이 사이클에 rollback Job 을 만들었다 — 지금 Job 은 되돌린 버전을 설치하는 Job 이다. 다시 롤백해도 같은 이미지를
+		// 받으므로 롤백하지 않는다. 롤백 원인은 롤백 소진과 같이 직전 상태(롤백 시작 메시지)로 잇는다.
+		if err := m.deleteInstallJob(ctx, job); client.IgnoreNotFound(err) != nil {
+			return false, 0, fmt.Errorf("rollback Job 삭제 실패: %w", err)
+		}
+		msg := withCause(withCause("rollback Job 실패: 수동 조치 필요", pull), lastStatusCause(state))
+		metrics.RecordUpgradeComplete(state.Spec.Vendor, "failure")
+		m.Recorder.Eventf(state, corev1.EventTypeWarning, "RollbackFailed", "%s (node=%s)", msg, state.Spec.NodeName)
+		return m.jobTransitionToFailed(ctx, state, msg)
+	}
+	return m.stopInstallJob(ctx, state, policy, job, term, pull)
+}
+
+// stopInstallJob 은 끝나지 않은 install Job 을 지우고 cause 로 실패를 마무리한다(installJobFailed). 지운 Job 이 캐시에
+// 남아 있으면 롤백이 그것을 진행 중인 롤백 Job 으로 읽으므로, 롤백으로 가면 캐시가 따라올 시간을 준다.
+func (m *UpgradeStateMachine) stopInstallJob(
+	ctx context.Context,
+	state *v1alpha1.DriverUpgradeState,
+	policy *v1alpha1.DriverInstallPolicy,
+	job *batchv1.Job,
+	term containerTermination,
+	cause string,
+) (bool, time.Duration, error) {
+	if err := m.deleteInstallJob(ctx, job); client.IgnoreNotFound(err) != nil {
+		return false, 0, fmt.Errorf("install Job 삭제 실패: %w", err)
+	}
+	requeue, after, err := m.installJobFailed(ctx, state, policy, term, cause)
+	if err == nil && state.Status.State == v1alpha1.UpgradeStateRollback {
+		after = installJobRecheckDelay
+	}
+	return requeue, after, err
+}
+
+// installImageNotPulled 는 install 컨테이너가 설치 이미지를 받지 못한 채 Job 시작(없으면 생성) 뒤 installPullGrace 가
+// 지났으면 실패 원인 문구를, 아니면 빈 값을 돌려준다. 시작 시각을 모르면 Job 시한까지 기다린다(종전 동작).
+func (m *UpgradeStateMachine) installImageNotPulled(ctx context.Context, job *batchv1.Job) (string, error) {
+	if started := jobStartedAt(job); started.IsZero() || time.Since(started) <= installPullGrace {
+		return "", nil
+	}
+	reason, detail, err := m.jobPodWaiting(ctx, job, driverjob.InstallContainerName)
+	if err != nil || !imagePullFailure(reason) {
+		return "", err
+	}
+	return fmt.Sprintf("설치 이미지를 받지 못함(%s): %s", reason, detail), nil
 }
 
 // restartStaleDevicePluginPods 는 since(=install Job 완료 시각) 이전에 기동한 노드의
@@ -414,21 +468,24 @@ func (m *UpgradeStateMachine) handleRollbackJob(
 		metrics.RecordUpgradeComplete(state.Spec.Vendor, "failure")
 		m.Recorder.Eventf(state, corev1.EventTypeWarning, "RollbackFailed",
 			"롤백할 이전 버전 없음(job): 수동 조치 필요 (node=%s)", state.Spec.NodeName)
+		state.Status.RollbackRefusal = rollbackRefusal(state, refusalNoPreviousVersion)
 		return m.jobTransitionToFailed(ctx, state, "이전 버전 없음(job): 수동 조치 필요")
 	}
 	markRolledBack(state, policy)
 
-	// rollback 대상 이미지: 캡처된 PreviousImage 우선, 없으면 DIP variant 재구성. kernelImages
-	// 정책도 재구성은 policy.Spec.Driver.Image(DKMS 이미지)에서 해 커널 토큰이 입력에 없으므로
-	// 별도 가드가 필요 없다(결과 …:<prev>-vN 는 이전 버전 DKMS 태그로 존재한다).
+	// rollback 대상 이미지: 캡처된 PreviousImage 우선, 없으면 previousImageFor(ngc·baked 는 설치 기록,
+	// 그 밖에는 DIP variant 재구성). kernelImages 정책도 재구성은 policy.Spec.Driver.Image(DKMS 이미지)에서
+	// 해 커널 토큰이 입력에 없다(결과 …:<prev>-vN 는 이전 버전 DKMS 태그). 사전 컴파일 기록은 previousImageFor 가 거른다.
 	prevImage := state.Status.PreviousImage
 	if prevImage == "" {
-		prevImage = reconstructPrevImage(policy.Spec.Driver.Image, policy.Spec.Driver.Installer, prevVersion, policy.Spec.Driver.ImageVersionBaked)
+		prevImage = previousImageFor(state, policy, prevVersion)
 	}
 	if prevImage == "" {
 		metrics.RecordUpgradeComplete(state.Spec.Vendor, "failure")
 		m.Recorder.Eventf(state, corev1.EventTypeWarning, "RollbackRefused",
 			"이전 이미지 미보유 + variant 재구성 실패(job): 수동 조치 필요 (node=%s)", state.Spec.NodeName)
+		state.Status.RollbackRefusal = rollbackRefusal(state,
+			fmt.Sprintf("이전 버전 %s 의 설치 이미지를 고르지 못함(설치 기록 없음·태그 재구성 실패)", prevVersion))
 		return m.jobTransitionToFailed(ctx, state, "rollback 대상 이미지 재구성 실패(job): 수동 조치 필요")
 	}
 
@@ -451,10 +508,10 @@ func (m *UpgradeStateMachine) handleRollbackJob(
 			}
 			return true, 5 * time.Second, nil
 		}
-		// 진행 중/완료 → Validating 이 관찰. (카운트 없음)
+		// 진행 중/완료 → Validating 이 관찰. (카운트 없음) 롤백 원인은 아래 롤백 시작과 같이 잇는다.
 		state.Status.DesiredVersion = prevVersion
 		return m.transitionTo(state, v1alpha1.UpgradeStateValidating,
-			fmt.Sprintf("rollback Job 진행(job): %s", prevVersion), 20*time.Second)
+			withCause(fmt.Sprintf("rollback Job 진행(job): %s", prevVersion), state.Status.Message), 20*time.Second)
 	}
 
 	if jobExists {
@@ -480,6 +537,7 @@ func (m *UpgradeStateMachine) handleRollbackJob(
 	// RenderInstallJob 이 아니라 RenderRollbackJob 이다 — 롤백 Job 은 다운그레이드를 허용받아야
 	// 하고 정책 선언 버전이 아니라 지시받은 이전 버전을 설치해야 한다. 일반 설치 Job 으로 렌더링하면
 	// installer 자신의 다운그레이드 가드가 거부해 롤백이 무동작이 된다.
+	state.Status.RollbackRefusal = ""
 	desired := driverjob.RenderRollbackJob(policy, state.Spec.NodeName, prevImage, prevVersion)
 	if err := m.Create(ctx, desired); err != nil && !apierrors.IsAlreadyExists(err) {
 		return false, 0, fmt.Errorf("rollback install Job 생성 실패: %w", err)
@@ -488,8 +546,10 @@ func (m *UpgradeStateMachine) handleRollbackJob(
 	m.Recorder.Eventf(state, corev1.EventTypeWarning, "RollbackStarted",
 		"노드 %s 롤백 시작(job): → %s (image=%s)", state.Spec.NodeName, prevVersion, prevImage)
 	metrics.RecordUpgradeComplete(state.Spec.Vendor, "rollback")
+	// 롤백 원인(Rollback 으로 전이한 메시지)을 잇는다 — rollback Job 이 이미지를 받지 못해 Failed 로 가면 이 메시지가 직전
+	// 상태로 남는다(handleUnfinishedInstallJob).
 	return m.transitionTo(state, v1alpha1.UpgradeStateValidating,
-		fmt.Sprintf("롤백 시작(job): %s", prevVersion), 20*time.Second)
+		withCause(fmt.Sprintf("롤백 시작(job): %s", prevVersion), state.Status.Message), 20*time.Second)
 }
 
 // ─────────────────────────────────────────────
@@ -529,8 +589,14 @@ const (
 	installJobDoneMessage = "install Job 완료 — 검증 중"
 	// holdConflictDefaultCause 는 종료 코드 3(hold 충돌)인데 종료 메시지가 비었을 때의 원인 문구다.
 	holdConflictDefaultCause = "hold 된 호스트 패키지가 드라이버 설치를 막는다(종료 메시지 없음)"
+	// versionUnavailableDefaultCause 는 종료 코드 4(저장소에 요청 버전 없음)인데 종료 메시지가 비었을 때의 원인 문구다.
+	versionUnavailableDefaultCause = "설치기 저장소에 요청한 드라이버 버전이 없다(종료 메시지 없음)"
 	// installJobRecheckDelay 는 install Job 을 지운 뒤 다시 보기까지의 간격이다.
 	installJobRecheckDelay = 5 * time.Second
+	// installPullGrace 는 install·rollback Job 이 설치 이미지를 받지 못해도 기다리는 시간이다 — kubelet 의 pull 재시도
+	// 간격이 상한(5분)에 닿는 한 주기다. 넘기면 Job 시한(기본 30분)까지 cordon 한 채 기다리지 않는다. 설치 전 점검의
+	// 유예(preflightPullGrace)도 이 값이다.
+	installPullGrace = 5 * time.Minute
 )
 
 // clearInstallRetryNote 는 install Job 이 끝났는데 상태 메시지가 아직 재시도 중이면 검증 중으로 바꾼다.
@@ -553,16 +619,15 @@ func (m *UpgradeStateMachine) noteInstallRetry(state *v1alpha1.DriverUpgradeStat
 }
 
 // installJobFailed 는 install Job 실패를 마무리한다. 되돌릴 이전 버전이 없으면(첫 설치, 이전 버전을 모르는
-// 복구 사이클) 롤백을 거치지 않는다 — 롤백은 "이전 버전 없음" 으로 끝나며 설치 원인을 덮는다. 원인은
-// installFailureCause 가 골라 상태 메시지와 이벤트에 싣는다.
+// 복구 사이클) 롤백을 거치지 않는다 — 롤백은 "이전 버전 없음" 으로 끝나며 설치 원인을 덮는다. 원인(cause, 대개
+// installFailureCause)은 상태 메시지와 이벤트에 싣는다.
 func (m *UpgradeStateMachine) installJobFailed(
 	ctx context.Context,
 	state *v1alpha1.DriverUpgradeState,
 	policy *v1alpha1.DriverInstallPolicy,
-	job *batchv1.Job,
 	term containerTermination,
+	cause string,
 ) (bool, time.Duration, error) {
-	cause := installFailureCause(state, policy, job, term)
 	exit := "파드 종료 기록 없음"
 	if term.found {
 		exit = fmt.Sprintf("exit=%d", term.exitCode)
@@ -580,11 +645,10 @@ func (m *UpgradeStateMachine) installJobFailed(
 	return m.jobTransitionToFailed(ctx, state, withCause("install Job 실패: 수동 조치 필요", cause))
 }
 
-// installFailureCause 는 install Job 실패의 원인 문구다. 설치 컨테이너 종료 메시지가 먼저다. hold 충돌 계약이
-// 있는 정책(preflightApplicable)에서 종료 코드 3 인데 메시지가 비면 기본 사유를 쓴다. Job 컨트롤러는
-// backoffLimit·시한에 닿으면 실행 중 파드를 지워 종료 기록이 없으므로, 그때는 Job 의 Failed 조건 사유를 앞에
-// 두고 재시도 중에 상태 메시지에 남긴 마지막 실패를 뒤에 잇는다. 재시도가 있었어도 시한 초과 같은 Job 쪽
-// 사유가 가려지지 않는다.
+// installFailureCause 는 install Job 실패의 원인 문구다. 설치 컨테이너 종료 메시지가 먼저다. 계약 종료 코드인데 메시지가
+// 비면 그 코드의 기본 사유(contractExitCause)를 쓴다. Job 컨트롤러는 backoffLimit·시한에 닿으면 실행 중 파드를 지워 종료
+// 기록이 없으므로, 그때는 Job 의 Failed 조건 사유를 앞에 두고 재시도 중에 상태 메시지에 남긴 마지막 실패를 뒤에 잇는다.
+// 재시도가 있었어도 시한 초과 같은 Job 쪽 사유가 가려지지 않는다.
 func installFailureCause(
 	state *v1alpha1.DriverUpgradeState,
 	policy *v1alpha1.DriverInstallPolicy,
@@ -592,11 +656,11 @@ func installFailureCause(
 	term containerTermination,
 ) string {
 	if term.found {
-		switch {
-		case term.message != "":
+		if term.message != "" {
 			return term.message
-		case term.exitCode == driverjob.ExitCodeHostPackageConflict && preflightApplicable(policy):
-			return holdConflictDefaultCause
+		}
+		if c := contractExitCause(policy, term.exitCode); c != "" {
+			return c
 		}
 	}
 	cause := jobFailedReason(job)
@@ -604,6 +668,20 @@ func installFailureCause(
 		cause = withCause(cause, state.Status.Message)
 	}
 	return cause
+}
+
+// contractExitCause 는 설치기 계약 종료 코드의 기본 원인 문구이고, 계약 밖이면 빈 값이다. 3(hold 충돌)은 NVIDIA apt
+// 설치기(preflightApplicable), 4(저장소에 요청 버전 없음)는 NVIDIA·Furiosa apt 설치기만의 계약이다 — 그 밖의 설치기
+// (ngc, Tenstorrent 의 script 등)는 같은 코드를 다른 뜻으로 낼 수 있다. 계약 코드는 재시작해도 같은 결과다.
+func contractExitCause(policy *v1alpha1.DriverInstallPolicy, exitCode int32) string {
+	switch {
+	case exitCode == driverjob.ExitCodeHostPackageConflict && preflightApplicable(policy):
+		return holdConflictDefaultCause
+	case exitCode == driverjob.ExitCodeVersionUnavailable && policy.Spec.Driver.Installer == v1alpha1.DriverInstallerAPT &&
+		(strings.EqualFold(policy.Spec.Vendor, "nvidia") || strings.EqualFold(policy.Spec.Vendor, "furiosa")):
+		return versionUnavailableDefaultCause
+	}
+	return ""
 }
 
 // hasRollbackTarget 은 되돌릴 이전 버전이 있는지다. 사이클을 열 때 currentVersion 을 옮겨 두므로
@@ -630,7 +708,8 @@ func withCause(msg, cause string) string {
 	return msg + " — " + cause
 }
 
-// lastStatusCause 는 롤백 소진 메시지에 이어 붙일 직전 상태 메시지다(롤백 전이에 실린 설치 원인). 비면 빈 값.
+// lastStatusCause 는 롤백 소진·rollback Job pull 실패 메시지에 이어 붙일 직전 상태 메시지다(롤백 전이에 실린 설치 원인, rollback
+// Job 의 Validating 이면 그 원인을 이은 롤백 시작 메시지). 비면 빈 값.
 func lastStatusCause(state *v1alpha1.DriverUpgradeState) string {
 	if state.Status.Message == "" {
 		return ""
@@ -652,18 +731,47 @@ func installTargetOf(state *v1alpha1.DriverUpgradeState, policy *v1alpha1.Driver
 	return image, version
 }
 
-// captureJobPreviousImage 는 업그레이드 착수 시 rollback 대상 이미지를 DUS status 에 캡처한다.
-// 이미 캡처됐거나 PreviousVersion 이 없으면 no-op. 재구성 결과가 검증된 build tag 일 때만 저장한다.
-// dipImage 는 policy.Spec.Driver.Image 다 — status.resolvedImage 를 주면 안 된다(reconstructPrevImage
-// 주석 참고).
-func captureJobPreviousImage(state *v1alpha1.DriverUpgradeState, dipImage, installer string, versionBaked bool) {
+// captureJobPreviousImage 는 업그레이드 착수 시 rollback 대상 이미지(previousImageFor)를 DUS status 에 캡처한다.
+// 이미 캡처됐거나 PreviousVersion 이 없으면 no-op. 고를 이미지가 없으면(재구성 실패) 비워 둔다.
+func captureJobPreviousImage(state *v1alpha1.DriverUpgradeState, policy *v1alpha1.DriverInstallPolicy) {
 	if state.Status.PreviousImage != "" || state.Status.PreviousVersion == "" {
 		return
 	}
-	candidate := reconstructPrevImage(dipImage, installer, state.Status.PreviousVersion, versionBaked)
-	if candidate != "" {
+	if candidate := previousImageFor(state, policy, state.Status.PreviousVersion); candidate != "" {
 		state.Status.PreviousImage = candidate
 	}
+}
+
+// previousImageFor 는 되돌릴 버전 prevVersion 을 설치할 이미지다. ngc·imageVersionBaked 정책(recordedImagePolicy)은
+// 이 노드가 그 버전을 검증까지 마친 이미지(lastInstalledImage)를 쓴다 — 새 정책 이미지의 빌드 개정으로 재구성하면 없는
+// 태그(…:2.11.0-v2)가 나오고, 규칙 밖 태그는 재구성하지 못한다. 사전 컴파일 커널 이미지 기록(그 커널 전용)과 저장소가
+// 정책 이미지와 다른 기록(옮기기 전 레지스트리일 수 있음)은 쓰지 않는다. 그 밖에는 종전대로 reconstructPrevImage 다(입력은
+// policy.Spec.Driver.Image).
+func previousImageFor(state *v1alpha1.DriverUpgradeState, policy *v1alpha1.DriverInstallPolicy, prevVersion string) string {
+	d := policy.Spec.Driver
+	rec := state.Status.LastInstalledImage
+	if recordedImagePolicy(policy) && prevVersion != "" && state.Status.LastInstalledVersion == prevVersion &&
+		rec != "" && !isPrecompiledKernelImage(rec) && imageRepository(rec) == imageRepository(d.Image) {
+		return rec
+	}
+	return reconstructPrevImage(d.Image, d.Installer, prevVersion, d.ImageVersionBaked)
+}
+
+// imageRepository 는 이미지 참조에서 태그·digest 를 뺀 이름이다. 레지스트리 포트의 ':' 는 태그로 보지 않는다.
+func imageRepository(ref string) string {
+	if i := strings.Index(ref, "@"); i >= 0 {
+		ref = ref[:i]
+	}
+	if i := strings.LastIndex(ref, ":"); i > strings.LastIndex(ref, "/") {
+		ref = ref[:i]
+	}
+	return ref
+}
+
+// recordedImagePolicy 는 이미지가 드라이버 버전을 담는 정책(ngc 또는 imageVersionBaked)인지다 — 롤백 대상 이미지를
+// 설치 기록에서 고른다(previousImageFor).
+func recordedImagePolicy(policy *v1alpha1.DriverInstallPolicy) bool {
+	return policy.Spec.Driver.Installer == v1alpha1.DriverInstallerNGC || policy.Spec.Driver.ImageVersionBaked
 }
 
 // reconstructPrevImage 는 DIP 이미지의 variant 접미사(-vN)와 prevVersion 을 결합해 이전 버전
@@ -752,7 +860,7 @@ func jobComplete(job *batchv1.Job) bool {
 }
 
 // finishedBeforeState 는 Job 이 DUS 가 지금 상태에 들어오기 전에 끝났는지다(완료·실패) — 지난 사이클·단계가 남긴
-// Job 이다. install·rollback·설치 전 점검 Job 은 노드 이름으로 이름이 정해지고 끝난 뒤 TTL 동안 남는다. 같은 상태
+// Job 이다. install·rollback·설치 전 점검·reboot Job 은 노드 이름으로 이름이 정해지고 끝난 뒤 TTL 동안 남는다. 같은 상태
 // 안의 재진입은 Job 이 상태 진입 뒤에 만들어져(끝난 시각도 그 뒤) 걸리지 않는다. 끝난 시각을 모르면 판단하지 않는다.
 func finishedBeforeState(job *batchv1.Job, state *v1alpha1.DriverUpgradeState) bool {
 	at := jobFinishedAt(job)
