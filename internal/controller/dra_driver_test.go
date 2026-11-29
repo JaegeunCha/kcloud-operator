@@ -2,12 +2,13 @@
 // dra_driver_test.go: DRA 드라이버 렌더러와 배포 게이트 시험
 // 상세: 벤더 chart 를 그대로 쓰지 않고 우리 라벨·이미지로 옮기는 것이 렌더러의
 // 존재 이유다. 그 치환이 실제로 일어나는지를 고정한다.
-// 생성일: 2026-08-07 | 수정일: 2026-10-11
+// 생성일: 2026-08-07 | 수정일: 2026-11-29
 // ============================================================
 package controller
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -24,6 +25,7 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	npuv1alpha1 "kcloud-operator/api/v1alpha1"
 )
@@ -1157,6 +1159,65 @@ func TestDualAdvertiseCondition_EventOnlyOnTransition(t *testing.T) {
 	r.detectDualAdvertisement(ctx, p)
 	if got := len(rec.Events); got != 0 {
 		t.Errorf("같은 True 상태 반복인데 이벤트 %d건 — 전이가 아니면 다시 나가면 안 된다", got)
+	}
+}
+
+// TestDualAdvertiseCondition_ResourceSliceListError 는 ResourceSlice 목록 실패를 종류별로 본다.
+// resource.k8s.io/v1 을 서빙하지 않는 클러스터(NoMatch)에는 발행물이 없으니 오류 없이 False 를
+// 남기고, 그 밖의 실패는 오류로 돌려주며 조건을 쓰지 않는다.
+func TestDualAdvertiseCondition_ResourceSliceListError(t *testing.T) {
+	cases := []struct {
+		name       string
+		listErr    error
+		wantErr    bool
+		wantReason string // 빈 문자열이면 조건이 없어야 한다
+	}{
+		{
+			name: "API 미서빙(NoMatch)",
+			listErr: &apimeta.NoKindMatchError{
+				GroupKind:        resourcev1.SchemeGroupVersion.WithKind("ResourceSlice").GroupKind(),
+				SearchedVersions: []string{resourcev1.SchemeGroupVersion.Version},
+			},
+			wantReason: "NoDualAdvertise",
+		},
+		{name: "서버 오류", listErr: apierrors.NewServiceUnavailable("etcd 응답 지연"), wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := sharingScheme()
+			c := fake.NewClientBuilder().WithScheme(s).WithInterceptorFuncs(interceptor.Funcs{
+				List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if _, ok := list.(*resourcev1.ResourceSliceList); ok {
+						return tc.listErr
+					}
+					return cl.List(ctx, list, opts...)
+				},
+			}).Build()
+			r := &NPUClusterPolicyReconciler{Client: c, Scheme: s}
+			ctx := context.Background()
+
+			_, err := r.dualAdvertiseNodes(ctx, vendorTenstorrent, draDriverNameTenstorrent, "tenstorrent.com/blackhole")
+			if tc.wantErr && !errors.Is(err, tc.listErr) {
+				t.Errorf("dualAdvertiseNodes err = %v, want 목록 오류(%v)", err, tc.listErr)
+			}
+			if !tc.wantErr && err != nil {
+				t.Errorf("dualAdvertiseNodes err = %v, want nil — 서빙하지 않는 API 에는 발행물이 없다", err)
+			}
+
+			p := &npuv1alpha1.NPUClusterPolicy{}
+			r.detectDualAdvertisement(ctx, p)
+			cond := apimeta.FindStatusCondition(p.Status.Conditions, npuv1alpha1.ConditionDualAdvertisement)
+			switch {
+			case tc.wantReason == "":
+				if cond != nil {
+					t.Errorf("목록 실패인데 조건을 남겼다: %+v", *cond)
+				}
+			case cond == nil:
+				t.Error("DualAdvertisement condition 이 없다")
+			case cond.Status != metav1.ConditionFalse || cond.Reason != tc.wantReason:
+				t.Errorf("condition = %s/%s, want False/%s (message %q)", cond.Status, cond.Reason, tc.wantReason, cond.Message)
+			}
+		})
 	}
 }
 

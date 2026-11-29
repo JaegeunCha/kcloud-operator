@@ -4,7 +4,7 @@
 // chart 의 affinity 가 NFD 와 벤더 탐지기 라벨 셋을 요구해 우리 클러스터에서는 어느
 // 노드에도 스케줄되지 않기 때문이다. 사설 미러 경로는 여기서 조립하지 않는다 — 레지스트리는
 // helm 이 조립해 완성된 경로를 spec 으로 내려준다.
-// 생성일: 2026-08-07 | 수정일: 2026-10-13
+// 생성일: 2026-08-07 | 수정일: 2026-11-29
 // ============================================================
 
 package controller
@@ -470,6 +470,10 @@ func (r *NPUClusterPolicyReconciler) dualAdvertiseNodes(
 ) ([]dualAdvertiseNode, error) {
 	var slices resourcev1.ResourceSliceList
 	if err := r.List(ctx, &slices); err != nil {
+		// 클러스터에 이 API 가 없으면 발행물도 없으니 이중광고 노드도 없다(countPublishingNodes 와 같은 처리).
+		if meta.IsNoMatchError(err) || runtime.IsNotRegisteredError(err) {
+			return nil, nil
+		}
 		return nil, fmt.Errorf("%s ResourceSlice 조회 실패: %w", vendor, err)
 	}
 	counts := map[string]int32{}

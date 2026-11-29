@@ -4,7 +4,7 @@
 // capability 가 바뀔 수도 있어, 같은 intent.Translate 를 다시 돌려 status 에 남긴다. 성공하면
 // Deployment 를 소유하고, 거절되면 Deployment 없이 Condition=False 로 사유만 남긴다 — 실행 중
 // Pod 은 강제로 죽이지 않고, 광고가 사라지면 자연히 Pending 된다.
-// 생성일: 2026-07-30 | 수정일: 2026-10-11
+// 생성일: 2026-07-30 | 수정일: 2026-11-29
 // ============================================================
 package controller
 
@@ -27,6 +27,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 
 	npuv1alpha1 "kcloud-operator/api/v1alpha1"
 	"kcloud-operator/internal/driveradapter"
@@ -470,9 +471,29 @@ func renderResourceClaimTemplate(aw *npuv1alpha1.AcceleratorWorkload, res *inten
 }
 
 func (r *AcceleratorWorkloadReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&npuv1alpha1.AcceleratorWorkload{}).
-		Owns(&appsv1.Deployment{}).
-		Owns(&resourcev1.ResourceClaimTemplate{}).
-		Complete(r)
+		Owns(&appsv1.Deployment{})
+	// resource.k8s.io/v1 은 1.34 부터 서빙된다. 서빙하지 않는 kind 를 Owns 로 걸면 그 informer 가 끝내
+	// 동기화되지 않아 CacheSyncTimeout(기본 2분) 뒤 매니저 전체가 종료되므로, REST mapper 가 그 kind 를
+	// 알 때만 watch 한다. NoMatch 가 아닌 오류(일시적 discovery 실패 등)는 기동 실패로 올린다 — 서빙하는
+	// 클러스터에서 watch 가 조용히 빠지면 안 된다. 판정은 기동 때 한 번뿐이라 나중에 서빙을 시작한
+	// 클러스터는 operator 를 재시작해야 watch 가 생긴다(그 사이에도 awRequeueInterval 주기 재조정은 돈다).
+	// 확인하는 GVK 는 Owns 에 넘기는 타입에서 scheme 으로 구해 둘이 어긋나지 않게 한다.
+	rct := &resourcev1.ResourceClaimTemplate{}
+	gvk, err := apiutil.GVKForObject(rct, mgr.GetScheme())
+	if err != nil {
+		return err
+	}
+	_, err = mgr.GetRESTMapper().RESTMapping(gvk.GroupKind(), gvk.Version)
+	switch {
+	case err == nil:
+		b = b.Owns(rct)
+	case apimeta.IsNoMatchError(err):
+		mgr.GetLogger().Info("resource.k8s.io/v1 is not served; not watching ResourceClaimTemplates "+
+			"(restart the operator after the cluster starts serving it)", "controller", "acceleratorworkload")
+	default:
+		return fmt.Errorf("check whether %s is served: %w", gvk, err)
+	}
+	return b.Complete(r)
 }
