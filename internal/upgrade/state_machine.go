@@ -4,7 +4,7 @@
 //       Idle → UpgradeRequired → PreFlight → Cordoning → Draining →
 //       Upgrading → Validating → Uncordoning → Idle (실패 시 Rollback)
 //       Rollback 도 maxRollbackAttempts 초과 시 터미널 Failed 로 전이 (자동 복구 중단).
-// 생성일: 2026-04-13 | 수정일: 2026-11-30
+// 생성일: 2026-04-13 | 수정일: 2026-12-01
 // ============================================================
 
 package upgrade
@@ -173,12 +173,12 @@ func (m *UpgradeStateMachine) TransitionState(
 		return m.handleFailed(ctx, state)
 	case v1alpha1.UpgradeStateUnverifiedVersion:
 		// terminal: verifiedVersions 화이트리스트에 없는 버전 — DS image patch 없이 대기.
-		// DIP.spec.verifiedVersions 를 수정하거나 DUS 를 삭제·재생성하여 복구한다.
-		logger.Info("UnverifiedVersion 터미널 상태 — DIP.spec.verifiedVersions 수정 필요 (수동 조치)",
+		// 이 상태는 스스로 나오지 않는다. DIP.spec.verifiedVersions 를 고친 뒤 DUS 를 삭제하면 다시 판정한다.
+		logger.Info("UnverifiedVersion 터미널 상태 — DIP.spec.verifiedVersions 수정 뒤 DUS 삭제로 다시 판정 (수동 조치)",
 			"node", state.Spec.NodeName, "desiredVersion", state.Status.DesiredVersion)
 		return true, 60 * time.Second, nil
-	case v1alpha1.UpgradeStateKernelNotAllowed:
-		return m.handleKernelNotAllowed(ctx, state, policy)
+	case v1alpha1.UpgradeStateKernelNotAllowed, v1alpha1.UpgradeStatePassthroughReserved:
+		return m.handleStoppedBeforeCycle(ctx, state, policy)
 	default:
 		logger.Info("알 수 없는 상태, Idle로 리셋", "state", state.Status.State)
 		return m.transitionTo(state, v1alpha1.UpgradeStateIdle, "알 수 없는 상태 리셋", 60*time.Second)
@@ -259,11 +259,11 @@ func heldRestoreVersion(state *v1alpha1.DriverUpgradeState) string {
 // startHeldRestore 는 롤백 보류 중 드라이버가 내려간 노드의 복구 사이클을 연다. 실패한 보류 목표가
 // 아니라 롤백이 복원한 버전(restored)을 다시 설치한다. 보류 기록과 previousVersion 은 남긴다 —
 // 재설치가 실패하면 같은 버전으로 롤백하고, 끝나면 보류가 그대로 이어진다.
-// 허용 목록(verifiedVersions)은 보지 않는다. 노드가 쓰던 버전이라 새 목표가 아니다. 커널 게이트(kernelGate)는 다른 사이클
-// 진입점과 같이 먼저 본다.
+// 허용 목록(verifiedVersions)은 보지 않는다. 노드가 쓰던 버전이라 새 목표가 아니다. 사이클 앞 게이트(beforeCycleGate)는 다른
+// 사이클 진입점과 같이 먼저 본다.
 func (m *UpgradeStateMachine) startHeldRestore(ctx context.Context, state *v1alpha1.DriverUpgradeState,
 	policy *v1alpha1.DriverInstallPolicy, restored string) (bool, time.Duration, error) {
-	if wait, after, err := m.kernelGate(ctx, state, policy); err != nil || wait {
+	if wait, after, err := m.beforeCycleGate(ctx, state, policy); err != nil || wait {
 		return wait, after, err
 	}
 	held := state.Status.RolledBackVersion
@@ -288,33 +288,80 @@ func kernelNotAllowedMessage(kernelVersion string, allowlist []string) string {
 		"허용된 커널로 부팅하거나 kernelAllowlist 에 이 커널을 넣을 것", kernelVersion, allowlist)
 }
 
-// kernelStopMessage 는 노드 커널이 spec.kernelAllowlist 밖이면 사유 문구를, 아니면 빈 값을 돌려준다. 노드가 없거나
-// 커널이 아직 보고되지 않았으면 판정할 수 없어 빈 값이다. Idle 게이트·PreFlight 안전망(stopForKernel)과 종점
-// 탈출(handleKernelNotAllowed)이 쓴다.
-func (m *UpgradeStateMachine) kernelStopMessage(ctx context.Context, state *v1alpha1.DriverUpgradeState,
-	policy *v1alpha1.DriverInstallPolicy) (string, error) {
+// vfioPCIBinding 은 detector 가 passthrough 바인딩으로 보고하는 NDR driverBinding 값이다.
+const vfioPCIBinding = "vfio-pci"
+
+// passthroughReservedMessage 는 노드의 가속기 전부가 passthrough 예약(status.passthroughReserved)이거나 이
+// 벤더·모델 장치가 모두 vfio-pci 에 바인딩됐으면 사유 문구를, 아니면 빈 문자열을 돌려준다. 맞는 장치가 없으면
+// 예약으로 보지 않는다. driverBinding 은 detector 가 그 벤더 PCI 장치 전부를 모은 대표값이다(일부만이면 mixed).
+func passthroughReservedMessage(ndr *v1alpha1.NodeDeviceReport, vendor, model string) string {
+	const tail = " — 드라이버를 설치하지 않는다(설치 Job·cordon 없음). 호스트에서 vfio-pci 바인딩을 풀거나 " +
+		"정책 skipOnPassthrough=false 로 설치를 허용하면 Idle 로 돌아간다"
+	if ndr.Status.PassthroughReserved {
+		return "노드의 가속기 전부가 vfio-pci 에 바인딩돼 passthrough 로 예약됨(status.passthroughReserved)" + tail
+	}
+	matched := false
+	for _, d := range ndr.Status.Devices {
+		if !strings.EqualFold(d.Vendor, vendor) || !DeviceModelMatches(d.Model, model) {
+			continue
+		}
+		if d.DriverBinding != vfioPCIBinding {
+			return ""
+		}
+		matched = true
+	}
+	if !matched {
+		return ""
+	}
+	return fmt.Sprintf("%s 장치 전부가 vfio-pci 에 바인딩돼 passthrough 로 예약됨(driverBinding)", vendor) + tail
+}
+
+// beforeCycleStop 은 사이클을 열기 직전에 멈춰야 할 보고 전용 종점과 사유 문구를 돌려준다. 장치가 passthrough
+// 로 예약됐으면 PassthroughReserved(정책 skipOnPassthrough=true 일 때만 — false 는 vfio 노드에도 설치하라는
+// 뜻이다), 노드 커널이 spec.kernelAllowlist 밖이면 KernelNotAllowed 다. 앞쪽이 우선이고, 멈출 이유가 없거나
+// NDR·노드가 없거나 커널이 아직 보고되지 않았으면(판정할 수 없음) 빈 값이다. Idle 게이트·PreFlight 안전망
+// (stopBeforeCycle)과 종점 탈출(handleStoppedBeforeCycle)이 쓴다.
+func (m *UpgradeStateMachine) beforeCycleStop(ctx context.Context, state *v1alpha1.DriverUpgradeState,
+	policy *v1alpha1.DriverInstallPolicy) (string, string, error) {
+	if policy.Spec.Driver.SkipOnPassthrough {
+		var ndr v1alpha1.NodeDeviceReport
+		if err := m.Get(ctx, types.NamespacedName{Name: state.Spec.NodeName}, &ndr); client.IgnoreNotFound(err) != nil {
+			return "", "", err
+		}
+		if msg := passthroughReservedMessage(&ndr, state.Spec.Vendor, state.Spec.Model); msg != "" {
+			return v1alpha1.UpgradeStatePassthroughReserved, msg, nil
+		}
+	}
 	if len(policy.Spec.KernelAllowlist) == 0 {
-		return "", nil
+		return "", "", nil
 	}
 	var node corev1.Node
 	if err := m.Get(ctx, types.NamespacedName{Name: state.Spec.NodeName}, &node); err != nil {
-		return "", client.IgnoreNotFound(err)
+		return "", "", client.IgnoreNotFound(err)
 	}
-	return kernelNotAllowedMessage(node.Status.NodeInfo.KernelVersion, policy.Spec.KernelAllowlist), nil
+	if msg := kernelNotAllowedMessage(node.Status.NodeInfo.KernelVersion, policy.Spec.KernelAllowlist); msg != "" {
+		return v1alpha1.UpgradeStateKernelNotAllowed, msg, nil
+	}
+	return "", "", nil
 }
 
-// stopForKernel 은 노드 커널이 허용 목록 밖이면 경고 이벤트와 함께 KernelNotAllowed 로 전이하고 true 를 돌려준다.
-// handleIdle 이 사이클을 열기 전(kernelGate)과 PreFlight 안전망이 부른다 — install Job·cordon 전이라 되돌릴 것이
-// 없다. 목표 버전은 정책 값으로 남긴다(handleKernelNotAllowed 가 이 값과 비교해 목표가 바뀌면 Idle 로 돌아간다).
-func (m *UpgradeStateMachine) stopForKernel(ctx context.Context, state *v1alpha1.DriverUpgradeState,
+// stopBeforeCycle 은 beforeCycleStop 이 종점을 고르면 이벤트와 함께 그 상태로 전이하고 true 를 돌려준다(이벤트
+// 이유는 상태 이름, passthrough 예약은 운영자가 정한 구성이라 Normal, 나머지는 Warning). handleIdle 이 사이클을
+// 열기 전(beforeCycleGate)과 PreFlight 안전망이 부른다 — install Job·cordon 전이라 되돌릴 것이 없다. 목표 버전은
+// 정책 값으로 남긴다(handleStoppedBeforeCycle 이 이 값과 비교해 목표가 바뀌면 Idle 로 돌아간다).
+func (m *UpgradeStateMachine) stopBeforeCycle(ctx context.Context, state *v1alpha1.DriverUpgradeState,
 	policy *v1alpha1.DriverInstallPolicy) (bool, error) {
-	msg, err := m.kernelStopMessage(ctx, state, policy)
-	if err != nil || msg == "" {
+	next, msg, err := m.beforeCycleStop(ctx, state, policy)
+	if err != nil || next == "" {
 		return false, err
 	}
-	m.Recorder.Eventf(state, corev1.EventTypeWarning, v1alpha1.UpgradeStateKernelNotAllowed, "%s", msg)
+	eventType := corev1.EventTypeWarning
+	if next == v1alpha1.UpgradeStatePassthroughReserved {
+		eventType = corev1.EventTypeNormal
+	}
+	m.Recorder.Eventf(state, eventType, next, "%s", msg)
 	state.Status.DesiredVersion = policy.Spec.Driver.Version
-	_, _, _ = m.transitionTo(state, v1alpha1.UpgradeStateKernelNotAllowed, msg, 0)
+	_, _, _ = m.transitionTo(state, next, msg, 0)
 	return true, nil
 }
 
@@ -323,18 +370,18 @@ const kernelPendingRecheck = 30 * time.Second
 
 // kernelPending 은 kernelAllowlist 가 있는데 노드 커널이 아직 보고되지 않았는지다(kubelet 이 nodeInfo 를 올리기 전).
 // 그동안 커널 판정을 미룬다 — 빈 값을 목록 밖으로 읽으면 KernelNotAllowed 로 잘못 멈추고, 판정 없이 사이클을 열면
-// 허용 목록을 건너뛴다. Idle 은 사이클을 열지 않고(kernelGate), PreFlight 는 노드 Ready 처럼 기다린다.
+// 허용 목록을 건너뛴다. Idle 은 사이클을 열지 않고(beforeCycleGate), PreFlight 는 노드 Ready 처럼 기다린다.
 func kernelPending(policy *v1alpha1.DriverInstallPolicy, kernelVersion string) bool {
 	return len(policy.Spec.KernelAllowlist) > 0 && kernelVersion == ""
 }
 
-// kernelGate 는 handleIdle 이 사이클을 열기 전(설치·self-heal·복원 재설치·버전 변경 경로)에 부르는 커널 게이트다. 노드
-// 커널이 허용 목록 밖이면 KernelNotAllowed 로 멈추고(stopForKernel), 아직 보고되지 않았으면(kernelPending) 대기 사유를
-// message 에 남기고 Idle 에서 기다린다 — 업그레이드 슬롯·cordon 을 쓰지 않는다. 멈추거나 기다리면 true 와 다시 볼
-// 간격을 돌려준다.
-func (m *UpgradeStateMachine) kernelGate(ctx context.Context, state *v1alpha1.DriverUpgradeState,
+// beforeCycleGate 는 handleIdle 이 사이클을 열기 전(설치·self-heal·복원 재설치·버전 변경 경로)에 부르는 사이클 앞 게이트다.
+// passthrough 예약이거나 노드 커널이 허용 목록 밖이면 그 종점으로 멈추고(stopBeforeCycle), 커널이 아직 보고되지
+// 않았으면(kernelPending) 대기 사유를 message 에 남기고 Idle 에서 기다린다 — 업그레이드 슬롯·cordon 을 쓰지 않는다.
+// 멈추거나 기다리면 true 와 다시 볼 간격을 돌려준다.
+func (m *UpgradeStateMachine) beforeCycleGate(ctx context.Context, state *v1alpha1.DriverUpgradeState,
 	policy *v1alpha1.DriverInstallPolicy) (bool, time.Duration, error) {
-	if stopped, err := m.stopForKernel(ctx, state, policy); err != nil || stopped {
+	if stopped, err := m.stopBeforeCycle(ctx, state, policy); err != nil || stopped {
 		return stopped, 0, err
 	}
 	if len(policy.Spec.KernelAllowlist) == 0 {
@@ -361,15 +408,16 @@ func (m *UpgradeStateMachine) kernelGate(ctx context.Context, state *v1alpha1.Dr
 	return true, kernelPendingRecheck, nil
 }
 
-// handleKernelNotAllowed 는 커널 허용 목록 밖이라 사이클을 열지 않은 종점이다. 커널·허용 목록이 맞게 바뀌거나 목표
-// 버전이 바뀌거나 사이클이 더는 필요 없으면(목표가 이미 로드됨, cycleNeeded) Idle 로 돌아가 다른 게이트와 함께 다시
-// 판정받는다. 머무는 동안 사유 문구를 지금 값으로 맞춘다.
-func (m *UpgradeStateMachine) handleKernelNotAllowed(
+// handleStoppedBeforeCycle 은 사이클 앞 게이트(beforeCycleStop)가 세운 종점(KernelNotAllowed·PassthroughReserved)이다.
+// 다시 판정해 같은 종점이 아니면(vfio-pci 바인딩 해제·skipOnPassthrough=false, 커널·허용 목록이 맞게 바뀜) Idle 로
+// 돌아간다. 목표 버전이 바뀌거나 사이클이 더는 필요 없어도(목표가 이미 로드됨, cycleNeeded) Idle 로 돌아가 다른
+// 게이트와 함께 다시 판정받는다. 머무는 동안 사유 문구를 지금 값으로 맞춘다.
+func (m *UpgradeStateMachine) handleStoppedBeforeCycle(
 	ctx context.Context,
 	state *v1alpha1.DriverUpgradeState,
 	policy *v1alpha1.DriverInstallPolicy,
 ) (bool, time.Duration, error) {
-	msg, err := m.kernelStopMessage(ctx, state, policy)
+	next, msg, err := m.beforeCycleStop(ctx, state, policy)
 	if err != nil {
 		return false, 0, err
 	}
@@ -377,10 +425,10 @@ func (m *UpgradeStateMachine) handleKernelNotAllowed(
 	if err != nil {
 		return false, 0, err
 	}
-	if desired := policy.Spec.Driver.Version; msg == "" || desired != state.Status.DesiredVersion || !needed {
+	if desired := policy.Spec.Driver.Version; next != state.Status.State || desired != state.Status.DesiredVersion || !needed {
 		return m.transitionTo(state, v1alpha1.UpgradeStateIdle,
-			fmt.Sprintf("KernelNotAllowed 해제(사유 해소, 목표 변경 또는 사이클 불필요 — 목표 %s) — Idle 에서 다시 판정",
-				desired), 0)
+			fmt.Sprintf("%s 해제(사유 해소, 목표 변경 또는 사이클 불필요 — 목표 %s) — Idle 에서 다시 판정",
+				state.Status.State, desired), 0)
 	}
 	state.Status.Message = msg
 	return true, 60 * time.Second, nil
@@ -452,7 +500,7 @@ func (m *UpgradeStateMachine) handleIdle(
 				state.Status.DesiredVersion = desiredVersion
 				return m.transitionTo(state, v1alpha1.UpgradeStateUnverifiedVersion, msg, 0)
 			}
-			if wait, after, err := m.kernelGate(ctx, state, policy); err != nil || wait {
+			if wait, after, err := m.beforeCycleGate(ctx, state, policy); err != nil || wait {
 				return wait, after, err
 			}
 			state.Status.DesiredVersion = desiredVersion
@@ -543,7 +591,7 @@ func (m *UpgradeStateMachine) handleIdle(
 		state.Status.DesiredVersion = desiredVersion
 		return m.transitionTo(state, v1alpha1.UpgradeStateUnverifiedVersion, msg, 0)
 	}
-	if wait, after, err := m.kernelGate(ctx, state, policy); err != nil || wait {
+	if wait, after, err := m.beforeCycleGate(ctx, state, policy); err != nil || wait {
 		return wait, after, err
 	}
 
@@ -600,9 +648,10 @@ func (m *UpgradeStateMachine) handlePreFlight(
 		return false, 0, fmt.Errorf("노드 조회 실패: %w", err)
 	}
 
-	// 커널 허용 목록은 handleIdle 이 사이클을 열기 전에 먼저 본다(stopForKernel). 여기는 그 뒤(슬롯 대기 중)에 커널이나
-	// 목록이 바뀐 경우의 안전망이다. cordon 전이라 되돌릴 것이 없어 롤백하지 않고 같은 종점으로 간다(슬롯도 풀린다).
-	if stopped, err := m.stopForKernel(ctx, state, policy); err != nil || stopped {
+	// 사이클 앞 게이트(passthrough 예약·커널 허용 목록)는 handleIdle 이 사이클을 열기 전에 먼저 본다(stopBeforeCycle).
+	// 여기는 그 뒤(슬롯 대기 중)에 바인딩·커널·목록이 바뀐 경우의 안전망이다. cordon 전이라 되돌릴 것이 없어 롤백하지
+	// 않고 같은 종점으로 간다(슬롯도 풀린다).
+	if stopped, err := m.stopBeforeCycle(ctx, state, policy); err != nil || stopped {
 		return stopped, 0, err
 	}
 

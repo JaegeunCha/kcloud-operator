@@ -3,7 +3,7 @@
 // 상세: DriverUpgradeState CRD를 감시하고 UpgradeStateMachine을 호출하여
 //       노드별 드라이버 업그레이드 상태 전이를 수행합니다.
 //       ensureUpgradeStates()로 NodeDeviceReport 기반 DUS CR을 자동 생성합니다.
-// 생성일: 2026-04-13 | 수정일: 2026-11-30
+// 생성일: 2026-04-13 | 수정일: 2026-12-01
 // ============================================================
 
 package controller
@@ -81,17 +81,23 @@ func (r *DriverUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 
 	// Defer cleanup — Reconcile 함수가 panic 으로 중단되거나 ctx 가 cancel 된 직후라도
-	// 사이클 종료 상태(Idle / Failed / "")에서는 라벨이 절대 남지 않도록 보장한다.
+	// 사이클 종료 상태(UpgradeCycleClosed)에서는 라벨이 남지 않도록 한다. 같은 노드의 다른 DUS 가
+	// 사이클 중이면 그 사이클의 라벨이라 남긴다(아래 otherCycleOnNode).
 	// reconcile ctx 와 분리된 background ctx 를 사용해야 ctx cancel 시에도 cleanup 이 실행됨.
 	defer func() {
 		// 패닉 자체는 그대로 전파하되, 라벨 cleanup 은 시도한다.
 		if state.Spec.NodeName == "" {
 			return
 		}
-		switch state.Status.State {
-		case v1alpha1.UpgradeStateIdle, "", v1alpha1.UpgradeStateFailed:
+		if v1alpha1.UpgradeCycleClosed(state.Status.State) {
 			cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
+			// 라벨은 노드 단위다. 같은 노드의 다른 DUS 가 사이클 중이면 그 사이클의 라벨이라 지우지 않는다 —
+			// 지우면 그 사이클의 health 복구 억제와 device-plugin 차단이 풀린다(혼재 노드). 목록을 못 읽어도
+			// 지우지 않는다. 남은 라벨은 sweep 이 노드의 모든 DUS 종료를 확인한 뒤 지운다.
+			if busy, err := r.otherCycleOnNode(cleanupCtx, &state); err != nil || busy {
+				return
+			}
 			if err := r.StateMachine.EnsureUpgradingLabelRemoved(cleanupCtx, state.Spec.NodeName); err != nil {
 				logger.Error(err, "defer cleanup: driver-upgrading 라벨 제거 실패",
 					"node", state.Spec.NodeName, "state", state.Status.State)
@@ -148,6 +154,21 @@ func (r *DriverUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 	// Furiosa DUS가 watch event를 받지 못하는 경우를 위한 주기적 재체크 (30초)
 	return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+}
+
+// otherCycleOnNode 는 같은 노드의 다른 DUS 가 사이클 중(UpgradeCycleClosed 가 아님)인지다. 자기 자신은
+// 캐시 사본이 이번 pass 의 전이보다 늦을 수 있어 이름으로 뺀다.
+func (r *DriverUpgradeReconciler) otherCycleOnNode(ctx context.Context, state *v1alpha1.DriverUpgradeState) (bool, error) {
+	var list v1alpha1.DriverUpgradeStateList
+	if err := r.List(ctx, &list); err != nil {
+		return false, err
+	}
+	for _, d := range list.Items {
+		if d.Name != state.Name && d.Spec.NodeName == state.Spec.NodeName && !v1alpha1.UpgradeCycleClosed(d.Status.State) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // ensureUpgradeStates는 NodeDeviceReport 기반으로 DriverUpgradeState CR을 자동 생성합니다.
@@ -327,9 +348,11 @@ func (r *DriverUpgradeReconciler) syncUpgradeState(ctx context.Context, nodeName
 
 	// currentVersion 동기화: Idle 상태에서 NDR이 갱신되었지만 버전이 일치하는 경우
 	// (desiredVersion == device.DriverVersion 이나 existing.Status.CurrentVersion이 stale).
-	// KernelNotAllowed 도 동기화한다 — 사이클 밖에서 목표가 로드되면 상태 기계가 이 값으로 종점에서 Idle 로 돌아간다.
+	// 사이클 앞 종점(KernelNotAllowed·PassthroughReserved)도 동기화한다 — 사이클 밖에서 목표가 로드되면 상태 기계가
+	// 이 값으로 종점에서 Idle 로 돌아간다.
 	if (existing.Status.State == v1alpha1.UpgradeStateIdle ||
-		existing.Status.State == v1alpha1.UpgradeStateKernelNotAllowed) &&
+		existing.Status.State == v1alpha1.UpgradeStateKernelNotAllowed ||
+		existing.Status.State == v1alpha1.UpgradeStatePassthroughReserved) &&
 		device.DriverVersion != "" &&
 		existing.Status.CurrentVersion != device.DriverVersion {
 
@@ -548,7 +571,7 @@ const stuckBlockingLabelGracePeriod = 15 * time.Second
 // sweepStuckUpgradingLabels 는 모든 노드를 점검하여 사이클이 비정상 종료된 채 driver-upgrading 또는
 // driver-upgrading-blocking 라벨만 남아 있는 경우 자동으로 제거한다. CRITICAL invariant — mid-cycle
 // (PreFlight ~ Uncordoning) 라벨은 어떤 경우에도 건드리지 않는다. 다음을 모두 만족할 때만 제거한다:
-// (1) 노드에 라벨이 있다 (2) 해당 노드+vendor 의 DUS state ∈ {Idle, "", Failed}(사이클 종료 상태) (3) DUS
+// (1) 노드에 라벨이 있다 (2) 그 노드의 DUS 가 모두 종료 상태(UpgradeCycleClosed) (3) DUS
 // LastTransitionTime 이 grace period 이상 경과(transient 보호) (4) 매칭 DUS 가 있다 — 하나도 없으면(vendor 미상)
 // 다른 컨트롤러 소유일 수 있어 보존한다. blocking 라벨은 lifecycle 이 좁아 grace 를 15s 로 더 짧게 둔다.
 func (r *DriverUpgradeReconciler) sweepStuckUpgradingLabels(ctx context.Context) error {
@@ -587,10 +610,7 @@ func (r *DriverUpgradeReconciler) sweepStuckUpgradingLabels(ctx context.Context)
 		allTerminal := true
 		oldestTransition := time.Now()
 		for _, dus := range nodeDUS {
-			switch dus.Status.State {
-			case v1alpha1.UpgradeStateIdle, "", v1alpha1.UpgradeStateFailed:
-				// 종료 상태
-			default:
+			if !v1alpha1.UpgradeCycleClosed(dus.Status.State) {
 				// mid-cycle — 절대 건드리지 않음
 				allTerminal = false
 			}

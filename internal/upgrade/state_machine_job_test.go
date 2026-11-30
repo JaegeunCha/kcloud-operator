@@ -3,8 +3,9 @@
 // 상세: fake client 기반. handleIdle 초기설치 분기, handleUpgradingJob(생성),
 //       handleValidatingJob(Job Complete+NDR→Uncordoning / 미완료→requeue /
 //       실패→Rollback), handleRollbackJob(재-Job / 이전버전 부재→Failed),
-//       daemonset 무영향(isJobMode), 지난 사이클이 남긴 완료 Job 의 재사용 금지 검증.
-// 생성일: 2026-07-16 | 수정일: 2026-11-30
+//       daemonset 무영향(isJobMode), 지난 사이클이 남긴 완료 Job 의 재사용 금지 검증,
+//       install 컨테이너 종료 기록 선택(최근 기록·같은 이름 Job 의 옛 파드 제외).
+// 생성일: 2026-07-16 | 수정일: 2026-12-01
 // ============================================================
 
 package upgrade
@@ -397,6 +398,28 @@ func TestHandleRollbackJob_NoPreviousVersion_Failed(t *testing.T) {
 	}
 	if dus.Status.State != v1alpha1.UpgradeStateFailed {
 		t.Errorf("state=%q, want Failed (이전 버전 없음)", dus.Status.State)
+	}
+}
+
+// 롤백 횟수를 소진한 Failed 메시지와 RollbackExhausted 이벤트는 직전 전이에 실린 설치 원인(저장소에 요청 버전 없음 등)을
+// 이어 붙인다. 원인이 없으면 "롤백 N회 초과" 만 남아 무엇이 설치를 막았는지 알 수 없다.
+func TestHandleRollbackJob_Exhausted_KeepsLastCause(t *testing.T) {
+	dus := makeJobDUS(v1alpha1.UpgradeStateRollback, verNew, verNew)
+	dus.Status.PreviousVersion = verOld
+	dus.Status.RollbackAttempts = 3
+	dus.Status.Message = withCause("install Job 실패: 롤백 시작", versionUnavailableDefaultCause)
+	dip := makeJobDIP(verNew, imgNew, true, true)
+	sm := newUpgradeSMWithRecorder(dus, dip)
+	if _, _, err := sm.handleRollbackJob(context.Background(), dus, dip); err != nil {
+		t.Fatalf("handleRollbackJob: %v", err)
+	}
+	if dus.Status.State != v1alpha1.UpgradeStateFailed || !strings.Contains(dus.Status.Message, "롤백 3회 초과") ||
+		!strings.Contains(dus.Status.Message, versionUnavailableDefaultCause) {
+		t.Errorf("state=%s message=%q", dus.Status.State, dus.Status.Message)
+	}
+	events := drainEvents(sm)
+	if !hasEvent(events, "RollbackExhausted") || !hasEvent(events, versionUnavailableDefaultCause) {
+		t.Errorf("RollbackExhausted 이벤트에 직전 원인이 없다: %v", events)
 	}
 }
 
@@ -1007,6 +1030,11 @@ func TestRollbackUsesRecordedImageForNonStandardTags(t *testing.T) {
 	if !brokenPreviousImage(kept, &v1alpha1.DriverInstallPolicy{}) {
 		t.Error("daemonset 정책의 규칙 밖 PreviousImage 는 종전대로 정리해야 한다")
 	}
+	dsNGC := pol.DeepCopy()
+	dsNGC.Spec.Driver.Mode = "" // daemonset
+	if !brokenPreviousImage(kept, dsNGC) {
+		t.Error("daemonset 모드 ngc 정책의 규칙 밖 PreviousImage 도 종전대로 정리해야 한다")
+	}
 }
 
 // Validating 의 install Job 조회도 캐시 없이 읽는다. 재부팅 뒤 Upgrading 이 옛 완료 Job 을 지우고 새 Job 을 만든 직후 캐시에
@@ -1230,5 +1258,83 @@ func TestHandleValidatingJob_VersionUnavailableExit(t *testing.T) {
 			t.Errorf("%s: state=%s message=%q gone=%v, want %s·%q", c.name, dus.Status.State, dus.Status.Message,
 				gone, c.wantState, c.wantCause)
 		}
+	}
+}
+
+// ── install 컨테이너 종료 기록(jobTermination·jobPods) ─────────────
+// 현재 상태(State)와 직전 상태(LastTerminationState)의 종료 기록 중 어느 쪽이 더 최근이든 최근 기록을 고른다. 이름이
+// 다른 컨테이너의 기록은 고르지 않는다.
+func TestJobTermination_PicksLatest(t *testing.T) {
+	job := makeInstallJob(false, false)
+	older := metav1.NewTime(time.Now().Add(-2 * time.Minute))
+	newer := metav1.NewTime(time.Now().Add(-1 * time.Minute))
+	for _, c := range []struct {
+		name            string
+		stateAt, lastAt metav1.Time
+		wantExit        int32
+		wantMessage     string
+	}{
+		{"현재 상태가 더 최근", newer, older, 1, "state"},
+		{"직전 상태가 더 최근", older, newer, driverjob.ExitCodeVersionUnavailable, "last"},
+	} {
+		pod := makeJobPod(job.Name, driverjob.InstallContainerName, driverjob.ExitCodeVersionUnavailable, "Error", "last", true)
+		pod.Status.ContainerStatuses[0].LastTerminationState.Terminated.FinishedAt = c.lastAt
+		pod.Status.ContainerStatuses[0].State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+			ExitCode: 1, Reason: "Error", Message: "state", FinishedAt: c.stateAt}}
+		sm := newUpgradeSMWithRecorder(job, pod)
+		got, err := sm.jobTermination(context.Background(), job, driverjob.InstallContainerName)
+		if err != nil || !got.found || got.exitCode != c.wantExit || got.message != c.wantMessage {
+			t.Errorf("%s: got=%+v err=%v, want 최근 종료(exit %d, %s)", c.name, got, err, c.wantExit, c.wantMessage)
+		}
+		if other, err := sm.jobTermination(context.Background(), job, "other"); err != nil || other.found {
+			t.Errorf("%s: 이름이 다른 컨테이너의 기록을 골랐다(found=%v err=%v)", c.name, other.found, err)
+		}
+	}
+	none, err := newUpgradeSMWithRecorder(job).jobTermination(context.Background(), job, driverjob.InstallContainerName)
+	if err != nil || none.found {
+		t.Errorf("파드 없음인데 found=%v err=%v", none.found, err)
+	}
+}
+
+// 종료 메시지는 여러 줄일 수 있다(설치기 로그 꼬리 등). 상태 메시지·이벤트에 한 줄로 실리도록 공백을 접는다.
+func TestJobTermination_FoldsMultilineMessage(t *testing.T) {
+	job := makeInstallJob(false, false)
+	pod := makeJobPod(job.Name, driverjob.InstallContainerName, 1, "Error", " 첫 줄\n\t둘째  줄\r\n셋째\n", false)
+	got, err := newUpgradeSMWithRecorder(job, pod).jobTermination(context.Background(), job, driverjob.InstallContainerName)
+	if err != nil || got.message != "첫 줄 둘째 줄 셋째" {
+		t.Errorf("message=%q err=%v, want 한 줄로 접힌 %q", got.message, err, "첫 줄 둘째 줄 셋째")
+	}
+}
+
+// 같은 이름으로 다시 만든 Job(install Job 을 지운 뒤의 rollback Job)의 종료 기록에는 옛 Job 의 파드가 섞이지 않는다.
+// 지워지는 중인 옛 파드는 같은 job-name 라벨을 달고 있어도 다른 UID 의 Job 이 소유한다.
+func TestJobTermination_SkipsPodsOfRecreatedJob(t *testing.T) {
+	const container, oldMsg, newMsg = driverjob.InstallContainerName, "옛 Job 의 파드", "새 Job 의 파드"
+	ctx := context.Background()
+	jobKind := batchv1.SchemeGroupVersion.WithKind("Job")
+	job := makeInstallJob(false, false)
+	job.UID = "uid-new"
+	oldJob := job.DeepCopy()
+	oldJob.UID = "uid-old"
+	recent := metav1.NewTime(time.Now())
+	earlier := metav1.NewTime(time.Now().Add(-time.Minute))
+
+	// 옛 파드는 종료 기록이 더 최근이고 종료 코드가 4 다. 고르면 새 Job 을 "저장소에 요청 버전 없음" 으로 오판한다.
+	oldPod := makeJobPod(job.Name, container, driverjob.ExitCodeVersionUnavailable, "Error", oldMsg, true)
+	oldPod.Name += "-old"
+	oldPod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(oldJob, jobKind)}
+	oldPod.Status.ContainerStatuses[0].LastTerminationState.Terminated.FinishedAt = recent
+	newPod := makeJobPod(job.Name, container, 1, "Error", newMsg, true)
+	newPod.Name += "-new"
+	newPod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(job, jobKind)}
+	newPod.Status.ContainerStatuses[0].LastTerminationState.Terminated.FinishedAt = earlier
+
+	got, err := newUpgradeSMWithRecorder(oldPod, newPod).jobTermination(ctx, job, container)
+	if err != nil || !got.found || got.exitCode != 1 || got.message != newMsg {
+		t.Errorf("got=%+v err=%v, want 새 Job 소유 파드의 종료(exit 1, %s)", got, err, newMsg)
+	}
+	onlyOld, err := newUpgradeSMWithRecorder(oldPod).jobTermination(ctx, job, container)
+	if err != nil || onlyOld.found {
+		t.Errorf("옛 Job 의 파드뿐인데 found=%v exit=%d err=%v, want found=false", onlyOld.found, onlyOld.exitCode, err)
 	}
 }

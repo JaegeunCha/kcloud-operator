@@ -3,7 +3,7 @@
 //
 //	describe 명령의 렌더·인자 파싱도 여기서 시험한다.
 //
-// 생성일: 2026-08-11 | 수정일: 2026-11-30
+// 생성일: 2026-08-11 | 수정일: 2026-12-01
 package main
 
 import (
@@ -590,12 +590,14 @@ func TestPrintStatusText_ClusterPolicyWithoutDevicePluginsUnchanged(t *testing.T
 
 // verifiedVersions 밖 버전 거절 안내는 허용 목록과 --allow-unverified 를 보여 주고, 정책에 model 이 있으면 다시 실행할
 // 명령에 --model 을 넣는다 — 없으면 같은 벤더 정책이 둘인 furiosa 에서 다시 실행해도 정책을 고르지 못해 거절된다.
+// 1.28 의 UnverifiedVersion 은 스스로 나오지 않으므로 kubectl delete dus 로 다시 판정하라고 안내한다.
 func TestUnverifiedUpgradeHelp_목록과model안내(t *testing.T) {
 	uv := &npuctl.UnverifiedVersionError{Policy: "furiosa-rngd-ds", Model: "rngd", Version: "2026.9.0",
 		Verified: []string{"2026.2.0", "2026.3.0"}}
 	out := unverifiedUpgradeHelp("furiosa", uv)
 	for _, want := range []string{"허용된 버전: 2026.2.0, 2026.3.0",
-		"kubectl npu upgrade furiosa --model rngd --version <허용된 버전>", "--allow-unverified"} {
+		"kubectl npu upgrade furiosa --model rngd --version <허용된 버전>", "--allow-unverified",
+		"kubectl delete dus <이름>"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("안내에 %q 가 없다:\n%s", want, out)
 		}

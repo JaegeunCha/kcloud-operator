@@ -1,7 +1,7 @@
 // ============================================================
 // operation_driver_participant_test.go: 드라이버 작업 본체 envtest
 // 상세: 드라이버 상태머신의 상태를 조정자 사건으로 옮기는 매핑과, 상태머신에 실제로 닿는지를 본다.
-// 생성일: 2026-08-01 | 수정일: 2026-11-30
+// 생성일: 2026-08-01 | 수정일: 2026-12-01
 // ============================================================
 package controller
 
@@ -128,10 +128,11 @@ var _ = Describe("driver participant outcome mapping", func() {
 	})
 
 	// 증명: 터미널 실패 상태와 보고 전용 종점이 모두 실패 사건이 된다.
-	// 깨는 뮤테이션: UnverifiedVersion·KernelNotAllowed 를 빠뜨리면 그 상태가 진행 중으로 남아 20분 상한까지 매달린다.
+	// 깨는 뮤테이션: 보고 전용 종점(UnverifiedVersion·KernelNotAllowed·PassthroughReserved)을 빠뜨리면 그 상태가 진행
+	// 중으로 남아 20분 상한까지 매달린다.
 	It("maps both terminal failures to an apply failure", func() {
 		for _, st := range []string{npuv1alpha1.UpgradeStateFailed, npuv1alpha1.UpgradeStateUnverifiedVersion,
-			npuv1alpha1.UpgradeStateKernelNotAllowed} {
+			npuv1alpha1.UpgradeStateKernelNotAllowed, npuv1alpha1.UpgradeStatePassthroughReserved} {
 			out := driverOutcomeFor(&npuv1alpha1.DriverUpgradeStateStatus{State: st})
 			Expect(out.Event).To(Equal(operation.EventApplyFailed), "state=%s", st)
 		}

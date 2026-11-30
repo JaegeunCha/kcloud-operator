@@ -3,7 +3,7 @@
 // 토글. 두 동작 모두 k8s API patch만 수행하며 operator 재조정(reconcile)이 실제 작업을 수행한다 —
 // 외부 상태 이원화 없음. ⚠️ 라이브 클러스터에서 이 경로를 실행하는 검증은 금지되어 있다(가드레일) —
 // fake client 단위 테스트로만 검증한다.
-// 생성일: 2026-07-16 | 수정일: 2026-11-30
+// 생성일: 2026-07-16 | 수정일: 2026-12-01
 package npuctl
 
 import (
@@ -41,8 +41,8 @@ type UpgradeResult struct {
 	NewVersion         string `json:"newVersion"`
 	NoChange           bool   `json:"noChange"`
 	ForceAnnotationSet bool   `json:"forceAnnotationSet,omitempty"`
-	// Unverified 는 AllowUnverified 로 verifiedVersions 밖 버전을 받아들였다는 표시입니다. 노드는 그 버전이
-	// 목록에 들어갈 때까지 UnverifiedVersion 에 머뭅니다.
+	// Unverified 는 AllowUnverified 로 verifiedVersions 밖 버전을 받아들였다는 표시입니다. 노드는 UnverifiedVersion 에서
+	// 멈추며, 그 버전을 목록에 넣은 뒤 `kubectl delete dus <이름>` 으로 다시 판정합니다.
 	Unverified bool `json:"unverified,omitempty"`
 }
 

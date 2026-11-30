@@ -4,7 +4,7 @@
 //       진입하는 대체 경로. "DS 이미지 patch + pod 삭제" 를 "install Job 생성/재생성" 으로,
 //       "DS pod Ready 관찰" 을 "Job 성공 종료 + NDR 일치" 로 재정의한다.
 //       install Job 의 신원은 이미지 + DRIVER_VERSION 두 값이다(jobTargetsInstall).
-// 생성일: 2026-07-16 | 수정일: 2026-11-30
+// 생성일: 2026-07-16 | 수정일: 2026-12-01
 // ============================================================
 
 package upgrade
@@ -424,8 +424,8 @@ func withCause(msg, cause string) string {
 	return msg + " — " + cause
 }
 
-// lastStatusCause 는 rollback Job pull 실패 메시지에 이어 붙일 직전 상태 메시지다(rollback Job 의 Validating 이면 롤백
-// 원인을 이은 롤백 시작 메시지). 비면 빈 값.
+// lastStatusCause 는 롤백 소진·rollback Job pull 실패 메시지에 이어 붙일 직전 상태 메시지다(롤백 전이에 실린 설치 원인,
+// rollback Job 의 Validating 이면 그 원인을 이은 롤백 시작 메시지). 비면 빈 값.
 func lastStatusCause(state *v1alpha1.DriverUpgradeState) string {
 	if state.Status.Message == "" {
 		return ""
@@ -613,11 +613,10 @@ func (m *UpgradeStateMachine) handleRollbackJob(
 	// Job 부재 → rollback Job 을 새로 생성 = 1회 attempt.
 	state.Status.RollbackAttempts++
 	if state.Status.RollbackAttempts > maxRollbacks {
+		msg := withCause(fmt.Sprintf("롤백 %d회 초과: 수동 조치 필요", maxRollbacks), lastStatusCause(state))
 		metrics.RecordUpgradeComplete(state.Spec.Vendor, "failure")
-		m.Recorder.Eventf(state, corev1.EventTypeWarning, "RollbackExhausted",
-			"롤백 %d회 초과(max=%d): 수동 조치 필요 (node=%s)",
-			state.Status.RollbackAttempts-1, maxRollbacks, state.Spec.NodeName)
-		return m.jobTransitionToFailed(ctx, state, fmt.Sprintf("롤백 %d회 초과: 수동 조치 필요", maxRollbacks))
+		m.Recorder.Eventf(state, corev1.EventTypeWarning, "RollbackExhausted", "%s (node=%s)", msg, state.Spec.NodeName)
+		return m.jobTransitionToFailed(ctx, state, msg)
 	}
 
 	metrics.RecordRollback(state.Spec.Vendor)

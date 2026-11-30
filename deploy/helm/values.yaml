@@ -1,5 +1,5 @@
 # values.yaml: NPU Operator 기본 설정값
-# 생성일: 2026-03-25 | 수정일: 2026-11-16
+# 생성일: 2026-03-25 | 수정일: 2026-12-01
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 레지스트리는 두 종류로 나뉜다. 어느 이미지가 어느 쪽에 속하는지는
@@ -411,9 +411,6 @@ driverInstallPolicies:
       versionSource: "Policy"
       # Passthrough 모드 노드에서 드라이버 설치 건너뜀
       skipOnPassthrough: true
-      env:
-        - name: NVIDIA_DRIVER_CHOICE
-          value: "recommended"
     toolkit:
       # enabled=true 시 ToolkitDaemonSet reconciler 가 nvidia-container-toolkit DS 를
       # 생성하여 containerd 에 nvidia runtime 을 등록한다(nvidia-ctk, idempotent).

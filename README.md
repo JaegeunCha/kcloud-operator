@@ -1,4 +1,4 @@
-<!-- README.md: kcloud operator 저장소 안내 — 지원 가속기, 빌드, 배포, CRD 목록, 개발 진입점 | 생성일: 2025-07-04 | 수정일: 2026-11-16 -->
+<!-- README.md: kcloud operator 저장소 안내 — 지원 가속기, 빌드, 배포, CRD 목록, 개발 진입점 | 생성일: 2025-07-04 | 수정일: 2026-12-01 -->
 <!-- cdocs-profile: blog -->
 
 # kcloud operator
@@ -329,7 +329,9 @@ spec:
 건너뛰고, 값이 있으면 목록 밖 버전에 대해 `DriverUpgradeState` 를 `UnverifiedVersion` 으로  
 전이시킵니다. `kubectl npu upgrade` 는 목록 밖 버전을 patch 하기 전에 거부하고 허용 목록을 보여  
 줍니다(의도한 경우 `--allow-unverified`). 노드 커널이 `kernelAllowlist` 밖이면 설치 Job·cordon 없이  
-`KernelNotAllowed` 로 멈추고, 커널이나 목록이 맞게 바뀌면 다시 판정합니다.
+`KernelNotAllowed` 로 멈추고, 커널이나 목록이 맞게 바뀌면 다시 판정합니다. 그 벤더 장치가 전부  
+vfio-pci 에 바인딩된(passthrough 예약) 노드는 드라이버를 설치하지 않고 `PassthroughReserved` 로  
+멈춥니다(`skipOnPassthrough: true`, 기본값).
 
 ---
 

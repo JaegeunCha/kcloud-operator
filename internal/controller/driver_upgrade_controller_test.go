@@ -2,13 +2,14 @@
 // driver_upgrade_controller_test.go: DriverUpgradeReconciler 단위 테스트
 // 상세: ensureUpgradeStates()의 currentVersion 동기화 및 findPolicy fallback 로직 검증
 //       fake client 기반 — envtest 불필요
-// 생성일: 2026-04-21 | 수정일: 2026-11-30
+// 생성일: 2026-04-21 | 수정일: 2026-12-01
 // ============================================================
 
 package controller
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -22,6 +23,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	v1alpha1 "kcloud-operator/api/v1alpha1"
 	"kcloud-operator/internal/upgrade"
@@ -172,9 +174,9 @@ func TestEnsureUpgradeStates_CurrentVersionSyncFromNDR(t *testing.T) {
 	}
 }
 
-// TestEnsureUpgradeStates_CurrentVersionSyncInKernelNotAllowed 는 KernelNotAllowed 종점에서도 NDR 버전을
-// currentVersion 에 반영하는지 본다 — 사이클 밖에서 목표가 로드된 노드를 상태 기계가 이 값으로 Idle 에 돌려보낸다.
-// 반영하지 않으면 그 노드는 커널이 바뀔 때까지 종점에 남는다.
+// TestEnsureUpgradeStates_CurrentVersionSyncInKernelNotAllowed 는 사이클 앞 종점(KernelNotAllowed·PassthroughReserved)
+// 에서도 NDR 버전을 currentVersion 에 반영하는지 본다 — 사이클 밖에서 목표가 로드된 노드를 상태 기계가 이 값으로 Idle 에
+// 돌려보낸다. 반영하지 않으면 그 노드는 사유가 풀릴 때까지 종점에 남는다.
 func TestEnsureUpgradeStates_CurrentVersionSyncInKernelNotAllowed(t *testing.T) {
 	const (
 		nodeName = "worker-1"
@@ -183,19 +185,23 @@ func TestEnsureUpgradeStates_CurrentVersionSyncInKernelNotAllowed(t *testing.T) 
 		version  = "1.9.8-3"
 		dusName  = "worker-1-furiosa"
 	)
-	dus := makeDUS(dusName, nodeName, vendor, model, v1alpha1.UpgradeStateKernelNotAllowed, "1.9.7-1", version)
-	r := newReconciler(workerNode(nodeName), makeNDR(nodeName, model, version), makeDIP("furiosa-warboy", model, version), dus)
+	for _, st := range []string{v1alpha1.UpgradeStateKernelNotAllowed, v1alpha1.UpgradeStatePassthroughReserved} {
+		t.Run(st, func(t *testing.T) {
+			dus := makeDUS(dusName, nodeName, vendor, model, st, "1.9.7-1", version)
+			r := newReconciler(workerNode(nodeName), makeNDR(nodeName, model, version), makeDIP("furiosa-warboy", model, version), dus)
 
-	ctx := context.Background()
-	if err := r.ensureUpgradeStates(ctx); err != nil {
-		t.Fatalf("ensureUpgradeStates 오류: %v", err)
-	}
-	var got v1alpha1.DriverUpgradeState
-	if err := r.Get(ctx, types.NamespacedName{Name: dusName}, &got); err != nil {
-		t.Fatalf("DUS 조회 실패: %v", err)
-	}
-	if got.Status.CurrentVersion != version || got.Status.State != v1alpha1.UpgradeStateKernelNotAllowed {
-		t.Errorf("state=%q currentVersion=%q, want KernelNotAllowed·%q", got.Status.State, got.Status.CurrentVersion, version)
+			ctx := context.Background()
+			if err := r.ensureUpgradeStates(ctx); err != nil {
+				t.Fatalf("ensureUpgradeStates 오류: %v", err)
+			}
+			var got v1alpha1.DriverUpgradeState
+			if err := r.Get(ctx, types.NamespacedName{Name: dusName}, &got); err != nil {
+				t.Fatalf("DUS 조회 실패: %v", err)
+			}
+			if got.Status.CurrentVersion != version || got.Status.State != st {
+				t.Errorf("state=%q currentVersion=%q, want %s·%q", got.Status.State, got.Status.CurrentVersion, st, version)
+			}
+		})
 	}
 }
 
@@ -718,8 +724,115 @@ func TestSweepStuckUpgradingLabels_RemovesFailedStuckLabel(t *testing.T) {
 	}
 }
 
+// 보고 전용 종점(UnverifiedVersion·KernelNotAllowed·PassthroughReserved)은 사이클을 열지 않고 멈춘 상태라 라벨을 쥐지
+// 않는다. 라벨이 남아 있으면(다른 벤더 DUS 의 정리 실패 등) sweep 은 Idle 처럼 지우고, 이 DUS 의 reconcile 이 끝날
+// 때 defer 정리도 지운다 — 진행 중으로 보면 종점에 머무는 동안 라벨이 영구히 남는다.
+func TestUpgradingLabelCleanup_ReportOnlyStatesAreClosed(t *testing.T) {
+	for _, st := range []string{
+		v1alpha1.UpgradeStateUnverifiedVersion,
+		v1alpha1.UpgradeStateKernelNotAllowed,
+		v1alpha1.UpgradeStatePassthroughReserved,
+	} {
+		t.Run(st, func(t *testing.T) {
+			const nodeName = "worker-reported"
+			r := newReconciler(nodeWithUpgradingLabel(nodeName),
+				dusWithTransition("worker-reported-nvidia", nodeName, "nvidia", st, 5*time.Minute))
+			if err := r.sweepStuckUpgradingLabels(context.Background()); err != nil {
+				t.Fatalf("sweep 오류: %v", err)
+			}
+			if hasUpgradingLabel(t, r, nodeName) {
+				t.Errorf("sweep: %s + grace 경과 라벨이 남음", st)
+			}
+
+			// defer 정리: grace 안이라 sweep 은 건너뛰고, 정책이 없어 reconcile 이 바로 끝나도 defer 가 지운다.
+			r = newReconciler(nodeWithUpgradingLabel(nodeName),
+				dusWithTransition("worker-reported-nvidia", nodeName, "nvidia", st, time.Second))
+			if _, err := r.Reconcile(context.Background(), ctrl.Request{
+				NamespacedName: types.NamespacedName{Name: "worker-reported-nvidia"}}); err != nil {
+				t.Fatalf("Reconcile 오류: %v", err)
+			}
+			if hasUpgradingLabel(t, r, nodeName) {
+				t.Errorf("defer: %s DUS 의 reconcile 뒤 라벨이 남음", st)
+			}
+		})
+	}
+}
+
+// TestReconcile_DeferKeepsLabelWhileAnotherCycleRunsOnNode 는 사이클을 닫은 DUS(Idle·보고 전용 종점)의 defer 가
+// 같은 노드의 다른 벤더 사이클이 진행 중이면 노드 라벨을 지우지 않는지 본다. 라벨은 노드 단위라 지우면 진행 중인
+// 사이클의 health 복구 억제·device-plugin 차단이 풀린다. 다른 DUS 도 닫혀 있으면 지우고, DUS 목록을 못 읽으면 남긴다.
+// 목록의 자기 사본이 이번 pass 의 전이보다 늦어 열린 상태로 보여도 자기 자신은 다른 사이클로 세지 않는다.
+func TestReconcile_DeferKeepsLabelWhileAnotherCycleRunsOnNode(t *testing.T) {
+	const nodeName = "worker-shared"
+	for _, tc := range []struct {
+		self, other string
+		wantLabel   bool
+	}{
+		{v1alpha1.UpgradeStateIdle, v1alpha1.UpgradeStateUpgrading, true},
+		{v1alpha1.UpgradeStatePassthroughReserved, v1alpha1.UpgradeStateUpgrading, true},
+		{v1alpha1.UpgradeStateIdle, v1alpha1.UpgradeStateCordoning, true},
+		{v1alpha1.UpgradeStatePassthroughReserved, v1alpha1.UpgradeStateRebootRequired, true},
+		{v1alpha1.UpgradeStatePassthroughReserved, v1alpha1.UpgradeStateIdle, false},
+		{v1alpha1.UpgradeStateIdle, v1alpha1.UpgradeStateKernelNotAllowed, false},
+	} {
+		t.Run(tc.self+"/"+tc.other, func(t *testing.T) {
+			self := dusWithTransition(nodeName+"-furiosa", nodeName, "furiosa", tc.self, 0)
+			other := dusWithTransition(nodeName+"-nvidia", nodeName, "nvidia", tc.other, 0)
+			// 다른 노드의 사이클은 이 노드 라벨과 무관하다.
+			elsewhere := dusWithTransition("worker-elsewhere-nvidia", "worker-elsewhere", "nvidia", v1alpha1.UpgradeStateUpgrading, 0)
+			r := newReconciler(nodeWithBothUpgradingLabels(nodeName), self, other, elsewhere)
+
+			_, _ = r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: self.Name}})
+			if hasUpgradingLabel(t, r, nodeName) != tc.wantLabel || hasBlockingLabel(t, r, nodeName) != tc.wantLabel {
+				t.Errorf("furiosa=%s nvidia=%s: 라벨 존재가 %v 가 아님", tc.self, tc.other, tc.wantLabel)
+			}
+		})
+	}
+
+	// reconcileWithDUSList 는 다른 DUS 없이 Idle 인 자기 DUS 를 Reconcile 하되, DUS 목록 조회 결과만 hook 으로 바꾼다.
+	reconcileWithDUSList := func(hook func(*v1alpha1.DriverUpgradeStateList) error) *DriverUpgradeReconciler {
+		self := dusWithTransition(nodeName+"-furiosa", nodeName, "furiosa", v1alpha1.UpgradeStateIdle, 0)
+		c := fake.NewClientBuilder().WithScheme(newTestScheme()).
+			WithObjects(nodeWithBothUpgradingLabels(nodeName), self).
+			WithStatusSubresource(&v1alpha1.DriverUpgradeState{}).
+			WithInterceptorFuncs(interceptor.Funcs{
+				List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if err := cl.List(ctx, list, opts...); err != nil {
+						return err
+					}
+					if l, ok := list.(*v1alpha1.DriverUpgradeStateList); ok {
+						return hook(l)
+					}
+					return nil
+				},
+			}).Build()
+		r := &DriverUpgradeReconciler{Client: c, Scheme: c.Scheme(), StateMachine: &upgrade.UpgradeStateMachine{Client: c}}
+		_, _ = r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: self.Name}})
+		return r
+	}
+
+	t.Run("DUS 목록 조회 실패", func(t *testing.T) {
+		r := reconcileWithDUSList(func(*v1alpha1.DriverUpgradeStateList) error { return errors.New("apiserver 일시 오류") })
+		if !hasUpgradingLabel(t, r, nodeName) || !hasBlockingLabel(t, r, nodeName) {
+			t.Errorf("다른 DUS 의 사이클 여부를 확인하지 못했는데 defer 가 라벨을 지웠다")
+		}
+	})
+
+	t.Run("목록의 자기 사본이 열린 상태", func(t *testing.T) {
+		r := reconcileWithDUSList(func(l *v1alpha1.DriverUpgradeStateList) error {
+			for i := range l.Items {
+				l.Items[i].Status.State = v1alpha1.UpgradeStateUncordoning
+			}
+			return nil
+		})
+		if hasUpgradingLabel(t, r, nodeName) || hasBlockingLabel(t, r, nodeName) {
+			t.Errorf("목록에 늦게 보인 자기 사본을 다른 사이클로 세어 defer 가 라벨을 남겼다")
+		}
+	})
+}
+
 // TestSweepStuckUpgradingLabels_PreservesActiveCycleLabel 는 mid-cycle (Cordoning, Draining,
-// Upgrading, Validating, Uncordoning, Rollback, PreFlight, UpgradeRequired) 라벨은
+// Upgrading, Validating, Uncordoning, Rollback, PreFlight, UpgradeRequired, RebootRequired, Rebooting) 라벨은
 // grace 경과와 무관하게 절대 제거하지 않음을 검증한다 — 정상 사이클 보호 invariant.
 func TestSweepStuckUpgradingLabels_PreservesActiveCycleLabel(t *testing.T) {
 	activeStates := []string{
@@ -731,6 +844,8 @@ func TestSweepStuckUpgradingLabels_PreservesActiveCycleLabel(t *testing.T) {
 		v1alpha1.UpgradeStateValidating,
 		v1alpha1.UpgradeStateUncordoning,
 		v1alpha1.UpgradeStateRollback,
+		v1alpha1.UpgradeStateRebootRequired,
+		v1alpha1.UpgradeStateRebooting,
 	}
 	for _, st := range activeStates {
 		t.Run(st, func(t *testing.T) {
@@ -1856,7 +1971,7 @@ func rebellionsTrackOnlyFixture(versionSource, policyVersion, hostVersion string
 	*corev1.Node, *v1alpha1.NodeDeviceReport, *v1alpha1.DriverInstallPolicy,
 ) {
 	node := workerNode("worker4")
-	node.Labels["kcloud.ai/rebellions.present"] = "true"
+	node.Labels["kcloud.ai/rebellions.present"] = labelValueTrue
 	ndr := &v1alpha1.NodeDeviceReport{
 		ObjectMeta: metav1.ObjectMeta{Name: "worker4"},
 		Spec:       v1alpha1.NodeDeviceReportSpec{NodeName: "worker4"},

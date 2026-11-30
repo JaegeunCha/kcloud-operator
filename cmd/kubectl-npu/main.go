@@ -1,7 +1,7 @@
 // main.go: kubectl-npu plugin — NPU Operator CLI
 // 상세: kubectl npu status[--json]/driver-version/upgrade/toggle/describe 명령을 제공한다.
 // 조회·제어 로직은 pkg/npuctl(kcloud-operator 모듈, replace로 로컬 참조)에 위임하고, CLI 파싱 + 사람용/JSON 출력 포맷팅만 담당한다.
-// 생성일: 2026-03-25 | 수정일: 2026-11-30
+// 생성일: 2026-03-25 | 수정일: 2026-12-01
 package main
 
 import (
@@ -348,7 +348,8 @@ func cmdUpgrade(args []string) {
 
 	fmt.Printf("✓ DriverInstallPolicy %q patched: %s → %s\n", result.PolicyName, result.PreviousVersion, result.NewVersion)
 	if result.Unverified {
-		fmt.Printf("! %s 는 verifiedVersions 밖이다 — 목록에 넣기 전까지 노드의 DriverUpgradeState 는 UnverifiedVersion 에 머문다\n",
+		fmt.Printf("! %s 는 verifiedVersions 밖이다 — 노드의 DriverUpgradeState 는 UnverifiedVersion 에서 멈춘다"+
+			"(목록에 넣은 뒤 kubectl delete dus <이름> 으로 다시 판정)\n",
 			result.NewVersion)
 	}
 	if result.ForceAnnotationSet {
@@ -374,7 +375,8 @@ func unverifiedUpgradeHelp(vendor string, uv *npuctl.UnverifiedVersionError) str
 		"진행 방법:\n"+
 		"  - 목록 안 버전으로 다시 실행: kubectl npu upgrade %s --version <허용된 버전>\n"+
 		"  - 정책의 verifiedVersions(helm 값)에 %s 를 추가한 뒤 다시 실행\n"+
-		"  - 목록 밖 버전을 의도했다면 --allow-unverified 로 patch(목록에 넣기 전까지 노드는 UnverifiedVersion 에 머문다)\n",
+		"  - 목록 밖 버전을 의도했다면 --allow-unverified 로 patch(노드는 UnverifiedVersion 에서 멈춘다. "+
+		"목록에 넣은 뒤 kubectl delete dus <이름> 으로 다시 판정)\n",
 		uv.Version, uv.Policy, strings.Join(uv.Verified, ", "), target, uv.Version)
 }
 

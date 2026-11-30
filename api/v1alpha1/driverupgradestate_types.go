@@ -1,12 +1,24 @@
 // driverupgradestate_types.go: DriverUpgradeState CRD 타입 정의
 // 상세: 노드별 드라이버 업그레이드 상태를 추적하는 클러스터 스코프 CRD
-// 생성일: 2026-04-13 | 수정일: 2026-11-30
+// 생성일: 2026-04-13 | 수정일: 2026-12-01
 
 package v1alpha1
 
 import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
+
+// UpgradeCycleClosed 는 업그레이드 사이클이 끝나 노드의 driver-upgrading 라벨을 쥐지 않는 상태인지다(Failed 는 cordon 을 남길 수 있다).
+// UnverifiedVersion·KernelNotAllowed·PassthroughReserved 는 사이클을 열지 않고 멈춘 보고 전용 종점이다.
+// 사이클 라벨 정리(defer·stuck 스윕)가 이 술어 하나를 쓴다.
+func UpgradeCycleClosed(state string) bool {
+	switch state {
+	case "", UpgradeStateIdle, UpgradeStateFailed,
+		UpgradeStateUnverifiedVersion, UpgradeStateKernelNotAllowed, UpgradeStatePassthroughReserved:
+		return true
+	}
+	return false
+}
 
 // 업그레이드 상태 상수
 const (
@@ -25,12 +37,17 @@ const (
 	UpgradeStateFailed = "Failed"
 	// UpgradeStateUnverifiedVersion 은 DIP.spec.verifiedVersions 화이트리스트에 없는
 	// driver version 이 지정된 경우 진입하는 terminal 상태입니다.
-	// DIP.spec.verifiedVersions 를 수정하거나 DUS 를 삭제·재생성하여 복구합니다.
+	// 이 상태는 스스로 나오지 않습니다. DIP.spec.verifiedVersions 를 고친 뒤 DUS 를 삭제하면 컨트롤러가 다시 만들어 판정합니다.
 	UpgradeStateUnverifiedVersion = "UnverifiedVersion"
 	// UpgradeStateKernelNotAllowed 는 노드 커널(node.status.nodeInfo.kernelVersion)이 spec.kernelAllowlist 밖이라
 	// 사이클을 열지 않은 보고 전용 종점이다. install Job·cordon·업그레이드 슬롯을 쓰지 않는다. 허용된 커널로
 	// 부팅하거나 허용 목록을 고치면, 또는 목표 버전이 바뀌면 Idle 로 돌아가 다시 판정받는다.
 	UpgradeStateKernelNotAllowed = "KernelNotAllowed"
+	// UpgradeStatePassthroughReserved 는 이 벤더 장치가 모두 vfio-pci 에 바인딩됐거나(NDR driverBinding) 노드의
+	// 가속기 전부가 passthrough 예약(NDR status.passthroughReserved)이라 드라이버를 설치하지 않는 보고 전용
+	// 종점이다(정책 skipOnPassthrough=true). install Job·cordon 을 만들지 않고, 호스트에서 바인딩을 풀거나
+	// skipOnPassthrough=false 로 바꾸면 Idle 로 돌아간다.
+	UpgradeStatePassthroughReserved = "PassthroughReserved"
 	// UpgradeStateRebootRequired 는 install 성공 후 cross-major 등으로 커널 모듈 교체에
 	// 노드 재부팅이 필요할 때(NDR.needsReboot=true) validator 체인 앞에서 진입하는 상태입니다.
 	UpgradeStateRebootRequired = "RebootRequired"

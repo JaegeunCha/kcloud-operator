@@ -1,13 +1,15 @@
-// state_machine_gates_test.go: idle cooldown defer + 사이클 앞 게이트(kernel allowlist) 단위 테스트
+// state_machine_gates_test.go: idle cooldown defer + 사이클 앞 게이트(passthrough·kernel allowlist) 단위 테스트
 // 상세: 라이브 트리거(cordon/drain/driver 변경) 없이 순수 state-machine 분기를 fake client 로 검증.
 //   - IdleCooldown: Idle 진입 직후 재트리거 연기(IdleCooldownDeferred, 상태 불변).
 //   - Kernel allowlist: Idle 에서 사이클 전에 KernelNotAllowed 로 멈춤, 종점 탈출, PreFlight 안전망.
+//   - Passthrough: vfio-pci 예약 장치는 사이클 전에 PassthroughReserved 로 멈춤, 종점 탈출, PreFlight 안전망.
 //
-// 생성일: 2026-07-21 | 수정일: 2026-11-30
+// 생성일: 2026-07-21 | 수정일: 2026-12-01
 package upgrade
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +19,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	v1alpha1 "kcloud-operator/api/v1alpha1"
 	"kcloud-operator/internal/driverjob"
@@ -389,5 +393,234 @@ func TestHandlePreFlight_KernelInAllowlist_Cordoning(t *testing.T) {
 	}
 	if dus.Status.State != v1alpha1.UpgradeStateCordoning {
 		t.Errorf("state=%q, want Cordoning (커널 일치 통과)", dus.Status.State)
+	}
+}
+
+// ── 항목2b: passthrough 예약 게이트 ─────────────────────────────────
+// passthroughNDR 은 그 벤더 장치 하나가 바인딩 binding 으로 보고된 NDR 이다(모듈 미로드 — vfio 노드의 보고 형태).
+// nodeReserved 는 노드 단위 status.passthroughReserved 다.
+func passthroughNDR(binding string, nodeReserved bool) *v1alpha1.NodeDeviceReport {
+	ndr := makeNDRWithDriver(false, "")
+	ndr.Status.Devices[0].DriverBinding = binding
+	ndr.Status.PassthroughReserved = nodeReserved
+	return ndr
+}
+
+// 장치가 전부 vfio-pci 에 바인딩된 노드의 첫 설치는 사이클을 열지 않는다 — 열면 설치기가 SKIP_ON_PASSTHROUGH 로
+// 건너뛰고 검증이 시한까지 기다려 Rollback·Failed 로 끝난다. 장치 단위(driverBinding)·노드 단위 표시 모두 같다.
+func TestHandleIdle_PassthroughReserved_StopsBeforeCycle(t *testing.T) {
+	for name, ndr := range map[string]*v1alpha1.NodeDeviceReport{
+		"driverBinding":       passthroughNDR(vfioPCIBinding, false),
+		"passthroughReserved": passthroughNDR("", true),
+	} {
+		t.Run(name, func(t *testing.T) {
+			dus := makeJobDUS(v1alpha1.UpgradeStateIdle, "", "")
+			dip := makeJobDIP(verNew, imgNew, true, true)
+			dip.Spec.Driver.SkipOnPassthrough = true // 차트 기본값
+			sm := newUpgradeSMWithRecorder(dus, dip, ndr, kernel515Node())
+
+			if _, _, err := sm.handleIdle(context.Background(), dus, dip); err != nil {
+				t.Fatalf("handleIdle: %v", err)
+			}
+			if dus.Status.State != v1alpha1.UpgradeStatePassthroughReserved {
+				t.Fatalf("state=%q, want PassthroughReserved (message %q)", dus.Status.State, dus.Status.Message)
+			}
+			if !strings.Contains(dus.Status.Message, "vfio-pci") || !strings.Contains(dus.Status.Message, "설치하지 않는다") {
+				t.Errorf("message 가 passthrough 예약과 미설치를 말하지 않음: %q", dus.Status.Message)
+			}
+			if !hasEvent(drainEvents(sm), "Normal PassthroughReserved") {
+				t.Error("PassthroughReserved 이벤트 미발행")
+			}
+			if n := installJobCount(t, sm); n != 0 || dus.Status.DesiredVersion != verNew {
+				t.Errorf("Job %d개, desiredVersion=%q — Job 없이 정책 목표만 남겨야 한다", n, dus.Status.DesiredVersion)
+			}
+		})
+	}
+}
+
+// passthrough 판정은 사이클을 여는 모든 진입점에서 같다 — 첫 설치뿐 아니라 daemonset 모드 버전 변경, Job 모드
+// self-heal(현재 버전 = 목표, 모듈 미로드), 롤백 보류 중 복원 재설치도 cordon·Job 없이 PassthroughReserved 로 멈추고
+// 종점의 목표는 정책 버전이다.
+func TestHandleIdle_PassthroughReserved_EveryCycleEntry(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		setup func() (*v1alpha1.DriverUpgradeState, *v1alpha1.DriverInstallPolicy)
+	}{
+		{"daemonset 모드 버전 변경", func() (*v1alpha1.DriverUpgradeState, *v1alpha1.DriverInstallPolicy) {
+			dip := makeJobDIP(verNew, imgNew, true, true)
+			dip.Spec.Driver.Mode = "" // daemonset
+			return makeJobDUS(v1alpha1.UpgradeStateIdle, verOld, verOld), dip
+		}},
+		{"Job 모드 self-heal", func() (*v1alpha1.DriverUpgradeState, *v1alpha1.DriverInstallPolicy) {
+			return makeJobDUS(v1alpha1.UpgradeStateIdle, verNew, verNew), makeJobDIP(verNew, imgNew, true, true)
+		}},
+		{"롤백 보류 중 복원 재설치", func() (*v1alpha1.DriverUpgradeState, *v1alpha1.DriverInstallPolicy) {
+			dus := makeJobDUS(v1alpha1.UpgradeStateIdle, verOld, verNew)
+			dip := makeJobDIP(verNew, imgNew, true, true)
+			dip.Generation = 3
+			dus.Status.RolledBackVersion, dus.Status.RolledBackGeneration = verNew, 3
+			dus.Status.PreviousVersion = verOld
+			return dus, dip
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dus, dip := c.setup()
+			dus.Status.LastTransitionTime = metav1.NewTime(time.Now().Add(-time.Hour)) // cooldown 경과
+			dip.Spec.Driver.SkipOnPassthrough = true
+			sm := newUpgradeSMWithRecorder(dus, dip, passthroughNDR(vfioPCIBinding, false), kernel515Node())
+
+			if _, _, err := sm.handleIdle(context.Background(), dus, dip); err != nil {
+				t.Fatalf("handleIdle: %v", err)
+			}
+			if dus.Status.State != v1alpha1.UpgradeStatePassthroughReserved {
+				t.Fatalf("state=%q, want PassthroughReserved (message %q)", dus.Status.State, dus.Status.Message)
+			}
+			if n := installJobCount(t, sm); n != 0 || dus.Status.DesiredVersion != verNew {
+				t.Errorf("Job %d개, desiredVersion=%q — Job 없이 정책 목표만 남겨야 한다", n, dus.Status.DesiredVersion)
+			}
+		})
+	}
+}
+
+// NDR 조회가 NotFound 가 아닌 오류로 실패하면 passthrough 를 판정하지 못한 것이다 — 예약이 아니라고 보고 사이클을
+// 여는 대신 오류를 돌려줘 상태를 그대로 둔다(다음 reconcile 이 다시 본다).
+func TestHandleIdle_PassthroughNDRGetErrorKeepsState(t *testing.T) {
+	dus := makeJobDUS(v1alpha1.UpgradeStateIdle, "", "")
+	dip := makeJobDIP(verNew, imgNew, true, true)
+	dip.Spec.Driver.SkipOnPassthrough = true
+	c := fake.NewClientBuilder().WithScheme(newUpgradeTestScheme()).
+		WithObjects(dus, dip, passthroughNDR(vfioPCIBinding, false)).
+		WithStatusSubresource(&v1alpha1.DriverUpgradeState{}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*v1alpha1.NodeDeviceReport); ok {
+					return errors.New("apiserver 일시 오류")
+				}
+				return cl.Get(ctx, key, obj, opts...)
+			},
+		}).Build()
+	sm := &UpgradeStateMachine{Client: c, Recorder: record.NewFakeRecorder(64)}
+
+	if _, _, err := sm.handleIdle(context.Background(), dus, dip); err == nil {
+		t.Fatal("NDR 조회 오류를 돌려주지 않음")
+	}
+	if dus.Status.State != v1alpha1.UpgradeStateIdle || installJobCount(t, sm) != 0 {
+		t.Errorf("state=%q, Job %d개 — 판정 못 하면 Idle 에 Job 없이 머물러야 한다", dus.Status.State, installJobCount(t, sm))
+	}
+}
+
+// 일부만 vfio-pci(mixed)이거나 바인딩이 자기 드라이버면 예약이 아니다 — 종전대로 사이클을 연다. 정책이
+// skipOnPassthrough=false 면 vfio 노드에도 설치하라는 뜻이라 전량 vfio-pci 여도 사이클을 연다.
+func TestHandleIdle_PassthroughNotReservedOpensCycle(t *testing.T) {
+	for _, c := range []struct {
+		binding string
+		skip    bool
+	}{{"mixed", true}, {"nvidia", true}, {"none", true}, {vfioPCIBinding, false}} {
+		dus := makeJobDUS(v1alpha1.UpgradeStateIdle, "", "")
+		dip := makeJobDIP(verNew, imgNew, true, true)
+		dip.Spec.Driver.SkipOnPassthrough = c.skip
+		sm := newUpgradeSMWithRecorder(dus, dip, passthroughNDR(c.binding, false))
+
+		if _, _, err := sm.handleIdle(context.Background(), dus, dip); err != nil {
+			t.Fatalf("handleIdle: %v", err)
+		}
+		if dus.Status.State != v1alpha1.UpgradeStateRequired {
+			t.Errorf("binding=%s skipOnPassthrough=%v: state=%q, want UpgradeRequired", c.binding, c.skip, dus.Status.State)
+		}
+	}
+}
+
+// passthrough 판정은 이 DUS 의 벤더·모델 장치만 본다 — 다중 벤더 노드에서 다른 벤더 장치의 바인딩이 판정을
+// 흔들면 안 된다. 이 벤더 장치가 전부 vfio-pci 면 다른 벤더가 자기 드라이버여도 예약이고, 이 벤더 장치가 없으면
+// 다른 벤더가 vfio-pci 여도 예약이 아니다(맞는 장치가 없으면 예약으로 보지 않는다).
+func TestHandleIdle_PassthroughDecisionIsVendorScoped(t *testing.T) {
+	thisVfio := passthroughNDR(vfioPCIBinding, false)
+	thisVfio.Status.Devices = append(thisVfio.Status.Devices,
+		v1alpha1.DeviceEntry{Vendor: "furiosa", Model: "warboy", DriverLoaded: true, DriverBinding: "furiosa"})
+	otherOnly := passthroughNDR("", false)
+	otherOnly.Status.Devices = []v1alpha1.DeviceEntry{{Vendor: "furiosa", Model: "warboy", DriverBinding: vfioPCIBinding}}
+	for _, c := range []struct {
+		name     string
+		ndr      *v1alpha1.NodeDeviceReport
+		reserved bool
+	}{
+		{"이 벤더 vfio-pci, 다른 벤더 자기 드라이버", thisVfio, true},
+		{"이 벤더 장치 없음, 다른 벤더 vfio-pci", otherOnly, false},
+	} {
+		dus := makeJobDUS(v1alpha1.UpgradeStateIdle, "", "")
+		dip := makeJobDIP(verNew, imgNew, true, true)
+		dip.Spec.Driver.SkipOnPassthrough = true
+		sm := newUpgradeSMWithRecorder(dus, dip, c.ndr)
+
+		if _, _, err := sm.handleIdle(context.Background(), dus, dip); err != nil {
+			t.Fatalf("%s: handleIdle: %v", c.name, err)
+		}
+		if got := dus.Status.State == v1alpha1.UpgradeStatePassthroughReserved; got != c.reserved {
+			t.Errorf("%s: state=%q, PassthroughReserved=%v 기대", c.name, dus.Status.State, c.reserved)
+		}
+	}
+}
+
+// PreFlight 안전망도 passthrough 게이트를 본다 — 슬롯을 기다리는 동안(UpgradeRequired, 슬롯은 벤더 구분 없이 기본
+// 1개) 장치가 vfio-pci 로 바뀌면 cordon 전에 PassthroughReserved 로 멈추고 Job 을 만들지 않는다.
+func TestHandlePreFlight_PassthroughReserved(t *testing.T) {
+	dus := makeJobDUS(v1alpha1.UpgradeStatePreFlight, "", verNew)
+	dip := makeJobDIP(verNew, imgNew, true, true)
+	dip.Spec.Driver.SkipOnPassthrough = true
+	sm := newUpgradeSMWithRecorder(dus, dip, passthroughNDR(vfioPCIBinding, false), kernel515Node())
+
+	if _, _, err := sm.handlePreFlight(context.Background(), dus, dip); err != nil {
+		t.Fatalf("handlePreFlight: %v", err)
+	}
+	if dus.Status.State != v1alpha1.UpgradeStatePassthroughReserved {
+		t.Fatalf("state=%q, want PassthroughReserved (message %q)", dus.Status.State, dus.Status.Message)
+	}
+	if !hasEvent(drainEvents(sm), "Normal PassthroughReserved") || installJobCount(t, sm) != 0 || isActiveState(dus.Status.State) {
+		t.Errorf("PassthroughReserved 이벤트·Job 0개·슬롯 해제를 기대했다(Job %d개)", installJobCount(t, sm))
+	}
+}
+
+// PassthroughReserved 는 바인딩이 풀리거나 정책이 skipOnPassthrough=false 로 바뀌면 Idle 로 돌아가고, 그대로면 머문다.
+func TestHandleStoppedBeforeCycle_PassthroughClears(t *testing.T) {
+	for _, c := range []struct {
+		binding   string
+		skip      bool
+		wantState string
+	}{
+		{vfioPCIBinding, true, v1alpha1.UpgradeStatePassthroughReserved},
+		{"none", true, v1alpha1.UpgradeStateIdle},
+		{vfioPCIBinding, false, v1alpha1.UpgradeStateIdle},
+	} {
+		dus := makeJobDUS(v1alpha1.UpgradeStatePassthroughReserved, "", verNew)
+		dip := makeJobDIP(verNew, imgNew, true, true)
+		dip.Spec.Driver.SkipOnPassthrough = c.skip
+		sm := newUpgradeSMWithRecorder(dus, dip, passthroughNDR(c.binding, false))
+
+		if _, _, err := sm.TransitionState(context.Background(), dus, dip); err != nil {
+			t.Fatalf("TransitionState: %v", err)
+		}
+		if dus.Status.State != c.wantState {
+			t.Errorf("binding=%s skipOnPassthrough=%v: state=%q, want %q", c.binding, c.skip, dus.Status.State, c.wantState)
+		}
+	}
+}
+
+// 종점의 사유가 바뀌면(커널 허용 목록 밖으로 멈춘 노드의 장치가 vfio-pci 로 예약됨) 그 종점에 머물지 않고 Idle 을
+// 거쳐 새 사유의 종점으로 간다 — 머물면 state 는 KernelNotAllowed 인데 message 는 passthrough 사유가 된다.
+func TestHandleStoppedBeforeCycle_ReasonChangeSwitchesState(t *testing.T) {
+	dus := makeJobDUS(v1alpha1.UpgradeStateKernelNotAllowed, "", verNew)
+	dip := makeJobDIP(verNew, imgNew, true, true)
+	dip.Spec.Driver.SkipOnPassthrough = true
+	dip.Spec.KernelAllowlist = []string{"6.8.*"}
+	sm := newUpgradeSMWithRecorder(dus, dip, passthroughNDR(vfioPCIBinding, false), kernel515Node())
+
+	for pass := 0; pass < 2; pass++ { // 첫 pass 는 Idle, 둘째 pass 는 Idle 게이트가 새 종점으로 보낸다
+		if _, _, err := sm.TransitionState(context.Background(), dus, dip); err != nil {
+			t.Fatalf("TransitionState: %v", err)
+		}
+	}
+	if dus.Status.State != v1alpha1.UpgradeStatePassthroughReserved || installJobCount(t, sm) != 0 {
+		t.Errorf("state=%q, Job %d개 — Job 없이 PassthroughReserved 기대(message %q)",
+			dus.Status.State, installJobCount(t, sm), dus.Status.Message)
 	}
 }
