@@ -1,12 +1,13 @@
 // main.go: kubectl-npu plugin — NPU Operator CLI
 // 상세: kubectl npu status[--json]/driver-version/upgrade/toggle/describe 명령을 제공한다.
 // 조회·제어 로직은 pkg/npuctl(kcloud-operator 모듈, replace로 로컬 참조)에 위임하고, CLI 파싱 + 사람용/JSON 출력 포맷팅만 담당한다.
-// 생성일: 2026-03-25 | 수정일: 2026-11-16
+// 생성일: 2026-03-25 | 수정일: 2026-11-30
 package main
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -123,8 +124,9 @@ Usage:
   kubectl npu status                              노드×벤더 집약 상태(텍스트) 출력
   kubectl npu status --json                       위와 동일한 내용을 JSON으로 출력(관리툴 소비용)
   kubectl npu driver-version                       노드별 설치된 드라이버 버전 표
-  kubectl npu upgrade <vendor> --version VER [--model M] [--force] [--auto]
+  kubectl npu upgrade <vendor> --version VER [--model M] [--force] [--auto] [--allow-unverified]
                                                     DriverInstallPolicy.spec.driver.version patch
+                                                    (verifiedVersions 밖 버전은 --allow-unverified 없이 거부)
   kubectl npu toggle <vendor> --enabled true|false NPUClusterPolicy.spec.<vendor>.enabled patch
   kubectl npu describe node [<노드>]                노드 하나(또는 전체)의 장치·광고량·health·evidence·정책
   kubectl npu describe node [<노드>] --json         위와 동일한 내용을 JSON 으로
@@ -286,7 +288,8 @@ func cmdDriverVersion() {
 
 func cmdUpgrade(args []string) {
 	if len(args) < 1 {
-		fmt.Fprintln(os.Stderr, "Usage: kubectl npu upgrade <vendor> --version <ver> [--model <model>] [--force] [--auto]")
+		fmt.Fprintln(os.Stderr, "Usage: kubectl npu upgrade <vendor> --version <ver> [--model <model>] [--force] [--auto] "+
+			"[--allow-unverified]")
 		os.Exit(1)
 	}
 
@@ -310,6 +313,9 @@ func cmdUpgrade(args []string) {
 			opts.Force = true
 		case "--auto":
 			opts.Auto = true
+		// verifiedVersions 밖 버전의 patch 는 이 플래그로만 받는다(--force 는 drain 강제라 뜻을 섞지 않는다).
+		case "--allow-unverified":
+			opts.AllowUnverified = true
 		}
 	}
 
@@ -321,7 +327,12 @@ func cmdUpgrade(args []string) {
 	c := newClientOrExit()
 	result, err := c.UpgradeVendor(context.Background(), vendor, version, opts)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		var uv *npuctl.UnverifiedVersionError
+		if errors.As(err, &uv) {
+			fmt.Fprint(os.Stderr, unverifiedUpgradeHelp(vendor, uv))
+		} else {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		}
 		os.Exit(1)
 	}
 
@@ -336,6 +347,10 @@ func cmdUpgrade(args []string) {
 	}
 
 	fmt.Printf("✓ DriverInstallPolicy %q patched: %s → %s\n", result.PolicyName, result.PreviousVersion, result.NewVersion)
+	if result.Unverified {
+		fmt.Printf("! %s 는 verifiedVersions 밖이다 — 목록에 넣기 전까지 노드의 DriverUpgradeState 는 UnverifiedVersion 에 머문다\n",
+			result.NewVersion)
+	}
 	if result.ForceAnnotationSet {
 		fmt.Println("✓ Force upgrade annotation set on NPUClusterPolicy")
 	}
@@ -345,6 +360,22 @@ func cmdUpgrade(args []string) {
 	fmt.Println("  kubectl get pods -n kube-system | grep npu-op-installer")
 	fmt.Println("  kubectl get events --field-selector reason=UpgradeStarted")
 	fmt.Println("  kubectl npu driver-version")
+}
+
+// unverifiedUpgradeHelp 는 verifiedVersions 밖 버전 거절의 안내문이다 — 허용 목록과 진행 방법 세 가지. 정책에
+// model 이 있으면 다시 실행할 명령에 --model 을 넣는다(furiosa 처럼 같은 벤더 정책이 둘이면 없을 때 고르지 못한다).
+func unverifiedUpgradeHelp(vendor string, uv *npuctl.UnverifiedVersionError) string {
+	target := vendor
+	if uv.Model != "" {
+		target += " --model " + uv.Model
+	}
+	return fmt.Sprintf("Error: 버전 %s 는 DriverInstallPolicy %s 의 verifiedVersions 에 없어 patch 하지 않았습니다.\n"+
+		"허용된 버전: %s\n"+
+		"진행 방법:\n"+
+		"  - 목록 안 버전으로 다시 실행: kubectl npu upgrade %s --version <허용된 버전>\n"+
+		"  - 정책의 verifiedVersions(helm 값)에 %s 를 추가한 뒤 다시 실행\n"+
+		"  - 목록 밖 버전을 의도했다면 --allow-unverified 로 patch(목록에 넣기 전까지 노드는 UnverifiedVersion 에 머문다)\n",
+		uv.Version, uv.Policy, strings.Join(uv.Verified, ", "), target, uv.Version)
 }
 
 func cmdToggle(args []string) {

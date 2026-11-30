@@ -327,7 +327,9 @@ spec:
 `mode: job` 은 설치를 일회성 Job 으로 실행해 특권 DaemonSet 을 상주시키지 않습니다.  
 `mode: daemonset` 경로는 회귀 대비로 남아 있습니다. `verifiedVersions` 가 비어 있으면 버전 검증을  
 건너뛰고, 값이 있으면 목록 밖 버전에 대해 `DriverUpgradeState` 를 `UnverifiedVersion` 으로  
-전이시킵니다.
+전이시킵니다. `kubectl npu upgrade` 는 목록 밖 버전을 patch 하기 전에 거부하고 허용 목록을 보여  
+줍니다(의도한 경우 `--allow-unverified`). 노드 커널이 `kernelAllowlist` 밖이면 설치 Job·cordon 없이  
+`KernelNotAllowed` 로 멈추고, 커널이나 목록이 맞게 바뀌면 다시 판정합니다.
 
 ---
 

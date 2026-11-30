@@ -1,17 +1,19 @@
 // ============================================================
 // driver_daemonset_controller_test.go: renderDriverDaemonSet 단위 테스트
 // 상세: operator pod anti-affinity, PreStop timeout 30s,
-// TerminationGracePeriodSeconds=60s 가 DS spec 에 박혀 있는지 검증
-// 생성일: 2026-04-27 | 수정일: 2026-10-11
+// TerminationGracePeriodSeconds=60s 가 DS spec 에 박혀 있는지, 정책 env 덧붙임 검증
+// 생성일: 2026-04-27 | 수정일: 2026-11-30
 // ============================================================
 
 package controller
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 
 	v1alpha1 "kcloud-operator/api/v1alpha1"
 )
@@ -99,6 +101,31 @@ func TestRenderDriverDaemonSet_AntiAffinityWithOperator(t *testing.T) {
 
 // TestRenderDriverDaemonSet_TerminationGrace 는 PreStop 의 rmmod hang 시에도
 // kubelet 이 일정 시간 안에 강제 종료할 수 있도록 grace 가 설정되었는지 검증한다.
+// TestRenderDriverDaemonSet_PolicyEnvAppended 는 정책 spec.driver.env 가 드라이버 DS 의 두 컨테이너(driver-manager·
+// driver)에 실리고 고정 변수 이름인 항목은 버려지는지 본다. driver 컨테이너는 RUN_MODE·REBOOT_STRATEGY 를 넣지
+// 않지만 그 이름도 고정이다 — RUN_MODE=job 이 들어가면 설치기가 설치 뒤 종료해 재시작을 되풀이한다.
+func TestRenderDriverDaemonSet_PolicyEnvAppended(t *testing.T) {
+	pol := renderTestPolicy("nvidia", "generic", "590.48.01")
+	pol.Spec.Driver.Env = []v1alpha1.KV{{Name: "INSTALL_OPTS", Value: "x"}, {Name: "DRIVER_VERSION", Value: "1.0.0"},
+		{Name: "RUN_MODE", Value: "job"}, {Name: "REBOOT_STRATEGY", Value: "Never"}}
+	spec := renderDriverDaemonSet(pol).Spec.Template.Spec
+	for _, c := range []corev1.Container{spec.InitContainers[0], spec.Containers[0]} {
+		got := map[string][]string{}
+		for _, e := range c.Env {
+			got[e.Name] = append(got[e.Name], e.Value)
+		}
+		if len(got["INSTALL_OPTS"]) != 1 || got["INSTALL_OPTS"][0] != "x" ||
+			len(got["DRIVER_VERSION"]) != 1 || got["DRIVER_VERSION"][0] != "590.48.01" {
+			t.Errorf("%s: INSTALL_OPTS=%v DRIVER_VERSION=%v — 정책 env 하나와 고정 버전 하나여야 한다",
+				c.Name, got["INSTALL_OPTS"], got["DRIVER_VERSION"])
+		}
+		if len(got["RUN_MODE"]) != 0 || slices.Contains(got["REBOOT_STRATEGY"], "Never") {
+			t.Errorf("%s: RUN_MODE=%v REBOOT_STRATEGY=%v — 고정 이름의 정책 항목이 들어갔다",
+				c.Name, got["RUN_MODE"], got["REBOOT_STRATEGY"])
+		}
+	}
+}
+
 func TestRenderDriverDaemonSet_TerminationGrace(t *testing.T) {
 	ds := renderDriverDaemonSet(renderTestPolicy("nvidia", "generic", "590.48.01"))
 

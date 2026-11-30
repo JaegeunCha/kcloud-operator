@@ -3,7 +3,7 @@
 // 상세: DriverUpgradeState CRD를 감시하고 UpgradeStateMachine을 호출하여
 //       노드별 드라이버 업그레이드 상태 전이를 수행합니다.
 //       ensureUpgradeStates()로 NodeDeviceReport 기반 DUS CR을 자동 생성합니다.
-// 생성일: 2026-04-13 | 수정일: 2026-11-16
+// 생성일: 2026-04-13 | 수정일: 2026-11-30
 // ============================================================
 
 package controller
@@ -326,8 +326,10 @@ func (r *DriverUpgradeReconciler) syncUpgradeState(ctx context.Context, nodeName
 	// LastTransitionTime 이 갱신돼 IdleCooldown 이 영원히 차지 않는다(실측).
 
 	// currentVersion 동기화: Idle 상태에서 NDR이 갱신되었지만 버전이 일치하는 경우
-	// (desiredVersion == device.DriverVersion 이나 existing.Status.CurrentVersion이 stale)
-	if existing.Status.State == v1alpha1.UpgradeStateIdle &&
+	// (desiredVersion == device.DriverVersion 이나 existing.Status.CurrentVersion이 stale).
+	// KernelNotAllowed 도 동기화한다 — 사이클 밖에서 목표가 로드되면 상태 기계가 이 값으로 종점에서 Idle 로 돌아간다.
+	if (existing.Status.State == v1alpha1.UpgradeStateIdle ||
+		existing.Status.State == v1alpha1.UpgradeStateKernelNotAllowed) &&
 		device.DriverVersion != "" &&
 		existing.Status.CurrentVersion != device.DriverVersion {
 

@@ -1,10 +1,12 @@
 // control_test.go: UpgradeVendor/SetVendorEnabled 단위 테스트(fake client)
 // 상세: 가드레일에 따라 제어 경로는 라이브 클러스터에서 실행하지 않고 fake client로만 검증한다.
-// 생성일: 2026-07-16 | 수정일: 2026-10-27
+// 생성일: 2026-07-16 | 수정일: 2026-11-30
 package npuctl
 
 import (
 	"context"
+	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -197,5 +199,68 @@ func TestUpgradeVendor_TrackOnly면거절(t *testing.T) {
 	}
 	if got.Spec.Driver.Version != "" {
 		t.Errorf("거절했는데 spec.driver.version 이 %q 로 바뀜", got.Spec.Driver.Version)
+	}
+}
+
+// verifiedFromVersion 은 아래 허용 목록 시험의 정책 현재 버전이다(목록 안 버전).
+const verifiedFromVersion = "580.126.09"
+
+// newVerifiedNvidiaClient 는 verifiedVersions 가 있는 NVIDIA 정책(nvidia-gpu-ds, 현재 580.126.09) 하나를 가진 시험용 Client 다.
+func newVerifiedNvidiaClient(t *testing.T) *Client {
+	t.Helper()
+	dip := &npuv1alpha1.DriverInstallPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "nvidia-gpu-ds"},
+		Spec: npuv1alpha1.DriverInstallPolicySpec{
+			Vendor: VendorNvidia, Model: "generic",
+			Driver:           npuv1alpha1.DriverSpec{Version: verifiedFromVersion},
+			VerifiedVersions: []string{verifiedFromVersion, "580.178.04"},
+		},
+	}
+	return newTestClient(t, dip)
+}
+
+// TestUpgradeVendor_목록밖버전은patch전에거절 은 verifiedVersions 밖 버전을 거절하고 정책을 바꾸지 않는지 본다.
+// 거절하지 않으면 patch 는 성공으로 보이지만 노드는 UnverifiedVersion 에 멈춘다. 비교는 완전 일치다 — Debian
+// revision 이 빠진 "580.178" 같은 근사값도 목록 밖이다.
+func TestUpgradeVendor_목록밖버전은patch전에거절(t *testing.T) {
+	c := newVerifiedNvidiaClient(t)
+	for _, ver := range []string{"570.195.03", "580.178"} {
+		_, err := c.UpgradeVendor(context.Background(), VendorNvidia, ver, UpgradeOptions{Auto: true})
+		var uv *UnverifiedVersionError
+		if !errors.As(err, &uv) {
+			t.Fatalf("%s: UnverifiedVersionError 기대, got %v", ver, err)
+		}
+		wantList := []string{verifiedFromVersion, "580.178.04"}
+		if uv.Policy != "nvidia-gpu-ds" || uv.Model != "generic" || uv.Version != ver || !slices.Equal(uv.Verified, wantList) {
+			t.Errorf("%s: 거절 내용 = %+v", ver, uv)
+		}
+	}
+	var got npuv1alpha1.DriverInstallPolicy
+	if err := c.c.Get(context.Background(), client.ObjectKey{Name: "nvidia-gpu-ds"}, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Spec.Driver.Version != verifiedFromVersion || got.Spec.UpgradePolicy != nil {
+		t.Errorf("거절했는데 정책이 바뀜: version=%q upgradePolicy=%+v", got.Spec.Driver.Version, got.Spec.UpgradePolicy)
+	}
+}
+
+// TestUpgradeVendor_AllowUnverified면patch하고표시 는 AllowUnverified 로 목록 밖 버전을 patch 하고 결과에
+// 그 사실을 남기는지, 목록 안 버전은 표시하지 않는지 본다.
+func TestUpgradeVendor_AllowUnverified면patch하고표시(t *testing.T) {
+	c := newVerifiedNvidiaClient(t)
+	result, err := c.UpgradeVendor(context.Background(), VendorNvidia, "570.195.03", UpgradeOptions{AllowUnverified: true})
+	if err != nil || !result.Unverified || result.NoChange {
+		t.Fatalf("result = %+v, err=%v", result, err)
+	}
+	var got npuv1alpha1.DriverInstallPolicy
+	if err := c.c.Get(context.Background(), client.ObjectKey{Name: "nvidia-gpu-ds"}, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Spec.Driver.Version != "570.195.03" {
+		t.Errorf("AllowUnverified 인데 patch 되지 않음: %q", got.Spec.Driver.Version)
+	}
+	listed, err := c.UpgradeVendor(context.Background(), VendorNvidia, "580.178.04", UpgradeOptions{})
+	if err != nil || listed.Unverified {
+		t.Errorf("목록 안 버전: result=%+v err=%v (표시 없이 통과 기대)", listed, err)
 	}
 }

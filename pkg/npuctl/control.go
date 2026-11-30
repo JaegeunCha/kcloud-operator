@@ -3,12 +3,13 @@
 // 토글. 두 동작 모두 k8s API patch만 수행하며 operator 재조정(reconcile)이 실제 작업을 수행한다 —
 // 외부 상태 이원화 없음. ⚠️ 라이브 클러스터에서 이 경로를 실행하는 검증은 금지되어 있다(가드레일) —
 // fake client 단위 테스트로만 검증한다.
-// 생성일: 2026-07-16 | 수정일: 2026-11-16
+// 생성일: 2026-07-16 | 수정일: 2026-11-30
 package npuctl
 
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -26,6 +27,9 @@ type UpgradeOptions struct {
 	// Model은 동일 벤더에 DIP가 둘 이상 있을 때(예: furiosa=warboy/rngd) 대상을 특정합니다.
 	// 비우면 해당 벤더의 DIP가 정확히 하나일 때만 허용되고, 둘 이상이면 에러로 후보를 안내합니다.
 	Model string
+	// AllowUnverified 는 true 면 정책의 verifiedVersions 밖 버전도 patch 합니다. 기본(false)은
+	// *UnverifiedVersionError 로 거절합니다 — 상태 기계가 그 버전을 설치하지 않으므로 patch 성공이 거짓 신호가 됩니다.
+	AllowUnverified bool
 }
 
 // UpgradeResult는 UpgradeVendor의 결과 요약입니다.
@@ -37,10 +41,42 @@ type UpgradeResult struct {
 	NewVersion         string `json:"newVersion"`
 	NoChange           bool   `json:"noChange"`
 	ForceAnnotationSet bool   `json:"forceAnnotationSet,omitempty"`
+	// Unverified 는 AllowUnverified 로 verifiedVersions 밖 버전을 받아들였다는 표시입니다. 노드는 그 버전이
+	// 목록에 들어갈 때까지 UnverifiedVersion 에 머뭅니다.
+	Unverified bool `json:"unverified,omitempty"`
+}
+
+// UnverifiedVersionError 는 요청 버전이 정책의 verifiedVersions 에 없어 patch 하지 않았다는 거절입니다.
+// 호출자는 Verified 로 허용 목록을 보여 줄 수 있습니다.
+type UnverifiedVersionError struct {
+	Policy   string
+	Model    string // 정책의 spec.model(다시 실행할 명령에 --model 로 쓴다). 없으면 빈 값
+	Version  string
+	Verified []string
+}
+
+func (e *UnverifiedVersionError) Error() string {
+	return fmt.Sprintf("버전 %s 는 DriverInstallPolicy %s 의 verifiedVersions %v 에 없습니다 — "+
+		"목록 안 버전을 고르거나 verifiedVersions 에 먼저 추가하세요(patch 하지 않음)", e.Version, e.Policy, e.Verified)
+}
+
+// checkVerified 는 version 이 정책의 verifiedVersions(비어 있지 않을 때)에 정확히 들어 있는지 본다. 비교는
+// 상태 기계 handleIdle 의 허용 목록 검사와 같은 완전 일치다. 목록 밖이면 AllowUnverified 가 없을 때
+// 거절하고, 있으면 true(목록 밖 수용)로 통과시킨다.
+func checkVerified(dip *npuv1alpha1.DriverInstallPolicy, version string, opts UpgradeOptions) (bool, error) {
+	list := dip.Spec.VerifiedVersions
+	if len(list) == 0 || slices.Contains(list, version) {
+		return false, nil
+	}
+	if !opts.AllowUnverified {
+		return false, &UnverifiedVersionError{Policy: dip.Name, Model: dip.Spec.Model, Version: version, Verified: list}
+	}
+	return true, nil
 }
 
 // UpgradeVendor는 vendor(+옵션 model)에 대응하는 단일 DriverInstallPolicy.spec.driver.version을
-// version으로 patch합니다. 매칭 DIP가 없거나 둘 이상(모델 미지정)이거나 TrackOnly 정책이면 에러를 반환합니다.
+// version으로 patch합니다. 매칭 DIP가 없거나 둘 이상(모델 미지정)이거나 TrackOnly 정책이거나 version 이
+// verifiedVersions 밖이면(AllowUnverified 없이) 에러를 반환합니다.
 // 모든 쓰기는 DIP(및 --force 시 NPUClusterPolicy annotation) patch로 귀결됩니다.
 func (c *Client) UpgradeVendor(
 	ctx context.Context,
@@ -61,6 +97,10 @@ func (c *Client) UpgradeVendor(
 				"드라이버는 호스트에서 직접 설치하고 이 정책은 버전만 추적합니다",
 			dip.Spec.Vendor, dip.Spec.Model, dip.Name)
 	}
+	unverified, err := checkVerified(dip, version, opts)
+	if err != nil {
+		return nil, err
+	}
 
 	prevVersion := dip.Spec.Driver.Version
 	result := &UpgradeResult{
@@ -69,6 +109,7 @@ func (c *Client) UpgradeVendor(
 		Model:           dip.Spec.Model,
 		PreviousVersion: prevVersion,
 		NewVersion:      version,
+		Unverified:      unverified,
 	}
 
 	if prevVersion == version {

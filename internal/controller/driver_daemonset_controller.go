@@ -1,7 +1,7 @@
 // driver_daemonset_controller.go: Driver DaemonSet 컨트롤러
 // 상세: DriverInstallPolicy.spec.driver.mode="daemonset"인 정책에 대해
 //       컨테이너화 드라이버 DaemonSet을 생성/업데이트합니다.
-// 생성일: 2026-04-13 | 수정일: 2026-11-16
+// 생성일: 2026-04-13 | 수정일: 2026-11-30
 
 package controller
 
@@ -24,6 +24,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	npuv1alpha1 "kcloud-operator/api/v1alpha1"
+	"kcloud-operator/internal/driverjob"
 	"kcloud-operator/internal/metrics"
 	"kcloud-operator/internal/naming"
 )
@@ -184,14 +185,14 @@ func renderDriverDaemonSet(pol *npuv1alpha1.DriverInstallPolicy) *appsv1.DaemonS
 							Image:           image,
 							ImagePullPolicy: corev1.PullIfNotPresent,
 							Command:         []string{"/usr/local/bin/driver-manager.sh"},
-							Env: []corev1.EnvVar{
+							Env: driverjob.AppendPolicyEnv([]corev1.EnvVar{
 								{Name: "DRIVER_VERSION", Value: pol.Spec.Driver.Version},
 								{Name: "REBOOT_STRATEGY", Value: pol.Spec.RebootStrategy},
 								{Name: "VENDOR", Value: pol.Spec.Vendor},
 								{Name: "ALLOW_DOWNGRADE", Value: strconv.FormatBool(pol.Spec.Driver.AllowDowngrade)},
 								{Name: "VERSION_SOURCE", Value: versionSourceOrDefault(pol.Spec.Driver.VersionSource)},
 								{Name: "SKIP_ON_PASSTHROUGH", Value: strconv.FormatBool(pol.Spec.Driver.SkipOnPassthrough)},
-							},
+							}, pol.Spec.Driver.Env),
 							SecurityContext: &corev1.SecurityContext{
 								Privileged: boolPtr(true),
 							},
@@ -221,13 +222,13 @@ func renderDriverDaemonSet(pol *npuv1alpha1.DriverInstallPolicy) *appsv1.DaemonS
 							Name:            "driver",
 							Image:           image,
 							ImagePullPolicy: corev1.PullIfNotPresent,
-							Env: []corev1.EnvVar{
+							Env: driverjob.AppendPolicyEnv([]corev1.EnvVar{
 								{Name: "DRIVER_VERSION", Value: pol.Spec.Driver.Version},
 								{Name: "VENDOR", Value: pol.Spec.Vendor},
 								{Name: "ALLOW_DOWNGRADE", Value: strconv.FormatBool(pol.Spec.Driver.AllowDowngrade)},
 								{Name: "VERSION_SOURCE", Value: versionSourceOrDefault(pol.Spec.Driver.VersionSource)},
 								{Name: "SKIP_ON_PASSTHROUGH", Value: strconv.FormatBool(pol.Spec.Driver.SkipOnPassthrough)},
-							},
+							}, pol.Spec.Driver.Env),
 							SecurityContext: &corev1.SecurityContext{
 								Privileged: boolPtr(true),
 							},

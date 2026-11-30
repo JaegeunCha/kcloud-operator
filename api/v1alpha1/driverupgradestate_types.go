@@ -1,6 +1,6 @@
 // driverupgradestate_types.go: DriverUpgradeState CRD 타입 정의
 // 상세: 노드별 드라이버 업그레이드 상태를 추적하는 클러스터 스코프 CRD
-// 생성일: 2026-04-13 | 수정일: 2026-11-16
+// 생성일: 2026-04-13 | 수정일: 2026-11-30
 
 package v1alpha1
 
@@ -27,6 +27,10 @@ const (
 	// driver version 이 지정된 경우 진입하는 terminal 상태입니다.
 	// DIP.spec.verifiedVersions 를 수정하거나 DUS 를 삭제·재생성하여 복구합니다.
 	UpgradeStateUnverifiedVersion = "UnverifiedVersion"
+	// UpgradeStateKernelNotAllowed 는 노드 커널(node.status.nodeInfo.kernelVersion)이 spec.kernelAllowlist 밖이라
+	// 사이클을 열지 않은 보고 전용 종점이다. install Job·cordon·업그레이드 슬롯을 쓰지 않는다. 허용된 커널로
+	// 부팅하거나 허용 목록을 고치면, 또는 목표 버전이 바뀌면 Idle 로 돌아가 다시 판정받는다.
+	UpgradeStateKernelNotAllowed = "KernelNotAllowed"
 	// UpgradeStateRebootRequired 는 install 성공 후 cross-major 등으로 커널 모듈 교체에
 	// 노드 재부팅이 필요할 때(NDR.needsReboot=true) validator 체인 앞에서 진입하는 상태입니다.
 	UpgradeStateRebootRequired = "RebootRequired"

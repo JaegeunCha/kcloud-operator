@@ -2,7 +2,7 @@
 // server_test.go: 관리 REST API 핸들러 단위 테스트
 // 상세: fake clientset(TokenReview/SAR reactor) + fake controller-runtime client(npuctl)로
 //       인증(401)/인가(403)/patch 매핑/오입력 거부(400)를 검증한다(라이브 불필요).
-// 생성일: 2026-07-20 | 수정일: 2026-11-16
+// 생성일: 2026-07-20 | 수정일: 2026-11-30
 // ============================================================
 
 package apiserver
@@ -155,6 +155,31 @@ func TestUpgrade_PatchesDIP(t *testing.T) {
 	}
 	if got.Spec.Driver.Version != "595.58.03" {
 		t.Fatalf("DIP version patch 안됨: %s", got.Spec.Driver.Version)
+	}
+}
+
+// TestUpgrade_UnverifiedVersion400 은 verifiedVersions 밖 버전을 400 으로 거절하고 DIP 를 바꾸지 않는지 본다 —
+// 200 으로 patch 하면 노드는 UnverifiedVersion 에 멈추는데 호출자는 성공으로 읽는다.
+func TestUpgrade_UnverifiedVersion400(t *testing.T) {
+	dip := &npuv1alpha1.DriverInstallPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "nvidia-gpu-ds"},
+		Spec: npuv1alpha1.DriverInstallPolicySpec{
+			Vendor: "nvidia", Model: "generic",
+			Driver:           npuv1alpha1.DriverSpec{Version: "580.159.03"},
+			VerifiedVersions: []string{"580.159.03"},
+		},
+	}
+	s, crc := newServer(t, okAuth(), dip)
+	w := do(t, s, "POST", "/api/v1/vendors/nvidia/upgrade", `{"version":"595.58.03"}`, "tok")
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "verifiedVersions") {
+		t.Fatalf("목록 밖 버전은 400(verifiedVersions 안내)이어야 함: got %d (%s)", w.Code, w.Body.String())
+	}
+	var got npuv1alpha1.DriverInstallPolicy
+	if err := crc.Get(context.Background(), client.ObjectKey{Name: "nvidia-gpu-ds"}, &got); err != nil {
+		t.Fatalf("DIP Get: %v", err)
+	}
+	if got.Spec.Driver.Version != "580.159.03" {
+		t.Fatalf("거절했는데 DIP version 이 바뀜: %s", got.Spec.Driver.Version)
 	}
 }
 

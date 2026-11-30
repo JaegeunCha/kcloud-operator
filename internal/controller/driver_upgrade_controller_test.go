@@ -2,7 +2,7 @@
 // driver_upgrade_controller_test.go: DriverUpgradeReconciler 단위 테스트
 // 상세: ensureUpgradeStates()의 currentVersion 동기화 및 findPolicy fallback 로직 검증
 //       fake client 기반 — envtest 불필요
-// 생성일: 2026-04-21 | 수정일: 2026-11-16
+// 생성일: 2026-04-21 | 수정일: 2026-11-30
 // ============================================================
 
 package controller
@@ -169,6 +169,33 @@ func TestEnsureUpgradeStates_CurrentVersionSyncFromNDR(t *testing.T) {
 	}
 	if got.Status.State != v1alpha1.UpgradeStateIdle {
 		t.Errorf("state가 변경되어서는 안 됨: got %q", got.Status.State)
+	}
+}
+
+// TestEnsureUpgradeStates_CurrentVersionSyncInKernelNotAllowed 는 KernelNotAllowed 종점에서도 NDR 버전을
+// currentVersion 에 반영하는지 본다 — 사이클 밖에서 목표가 로드된 노드를 상태 기계가 이 값으로 Idle 에 돌려보낸다.
+// 반영하지 않으면 그 노드는 커널이 바뀔 때까지 종점에 남는다.
+func TestEnsureUpgradeStates_CurrentVersionSyncInKernelNotAllowed(t *testing.T) {
+	const (
+		nodeName = "worker-1"
+		vendor   = "furiosa"
+		model    = "warboy"
+		version  = "1.9.8-3"
+		dusName  = "worker-1-furiosa"
+	)
+	dus := makeDUS(dusName, nodeName, vendor, model, v1alpha1.UpgradeStateKernelNotAllowed, "1.9.7-1", version)
+	r := newReconciler(workerNode(nodeName), makeNDR(nodeName, model, version), makeDIP("furiosa-warboy", model, version), dus)
+
+	ctx := context.Background()
+	if err := r.ensureUpgradeStates(ctx); err != nil {
+		t.Fatalf("ensureUpgradeStates 오류: %v", err)
+	}
+	var got v1alpha1.DriverUpgradeState
+	if err := r.Get(ctx, types.NamespacedName{Name: dusName}, &got); err != nil {
+		t.Fatalf("DUS 조회 실패: %v", err)
+	}
+	if got.Status.CurrentVersion != version || got.Status.State != v1alpha1.UpgradeStateKernelNotAllowed {
+		t.Errorf("state=%q currentVersion=%q, want KernelNotAllowed·%q", got.Status.State, got.Status.CurrentVersion, version)
 	}
 }
 

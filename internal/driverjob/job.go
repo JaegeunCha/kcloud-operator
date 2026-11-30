@@ -3,7 +3,7 @@
 // 상세: 상시 privileged driver DaemonSet 대신 "순간 install Job" 을 렌더한다. DS pod spec 을
 // 재사용하되 Job 전용으로 변형한다(세부는 renderJob 주석). node-agent 가 그대로 흡수할 수
 // 있도록 controller 에 의존하지 않는 독립 패키지로 둔다.
-// 생성일: 2026-07-16 | 수정일: 2026-10-11
+// 생성일: 2026-07-16 | 수정일: 2026-11-30
 // ============================================================
 
 // Package driverjob renders the one-shot driver install Job used by
@@ -12,6 +12,7 @@
 package driverjob
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 
@@ -90,7 +91,7 @@ func renderJob(
 		nodeSelector = pol.Spec.NodeSelector
 	}
 
-	// env: DS driver 컨테이너 env(안전장치 a/b/c) + RUN_MODE=job.
+	// env: DS driver 컨테이너 env(안전장치 a/b/c) + RUN_MODE=job, 그 뒤에 정책 spec.driver.env(AppendPolicyEnv).
 	// RUN_MODE=job 이 entrypoint 의 상주 while-loop 를 exit 0 으로 분기시킨다.
 	// 롤백은 정의상 내려가는 일이라 정책 가드를 넘어선다(RenderRollbackJob 주석 참조).
 	allowDowngrade := pol.Spec.Driver.AllowDowngrade
@@ -100,7 +101,7 @@ func renderJob(
 		versionSource = versionSourcePolicy
 	}
 
-	env := []corev1.EnvVar{
+	env := AppendPolicyEnv([]corev1.EnvVar{
 		{Name: "RUN_MODE", Value: "job"},
 		{Name: "DRIVER_VERSION", Value: version},
 		{Name: "REBOOT_STRATEGY", Value: pol.Spec.RebootStrategy},
@@ -108,7 +109,7 @@ func renderJob(
 		{Name: "ALLOW_DOWNGRADE", Value: strconv.FormatBool(allowDowngrade)},
 		{Name: "VERSION_SOURCE", Value: versionSource},
 		{Name: "SKIP_ON_PASSTHROUGH", Value: strconv.FormatBool(pol.Spec.Driver.SkipOnPassthrough)},
-	}
+	}, pol.Spec.Driver.Env)
 
 	volumeMounts := []corev1.VolumeMount{
 		{Name: "host-modules", MountPath: "/lib/modules"},
@@ -200,6 +201,30 @@ func renderJob(
 		},
 	}
 	return job
+}
+
+// fixedEnvNames 는 operator 가 설치기 컨테이너에 정하는 환경변수 이름이다. 정책 spec.driver.env 는 컨테이너가 그
+// 이름을 실제로 넣는지와 무관하게 이 이름을 쓸 수 없다 — daemonset 모드 driver 컨테이너는 RUN_MODE 를 넣지 않지만
+// 정책이 RUN_MODE=job 을 넣으면 설치기가 설치 뒤 종료해 재시작을 되풀이한다.
+var fixedEnvNames = []string{
+	"RUN_MODE", "DRIVER_VERSION", "REBOOT_STRATEGY", "VENDOR", "ALLOW_DOWNGRADE", "VERSION_SOURCE", "SKIP_ON_PASSTHROUGH",
+}
+
+// AppendPolicyEnv 는 operator 가 정하는 고정 env 뒤에 정책 spec.driver.env 를 붙인다. 이름이 fixedEnvNames 이거나
+// fixed 에 있는 정책 항목은 버린다 — 설치기 옵션은 정책으로 더하되 설치 대상·모드는 정책의 다른 필드가 정하고 상태
+// 기계가 Job 의 DRIVER_VERSION 을 읽는다. install·rollback Job 과 daemonset 모드의 드라이버 컨테이너가 이 함수 하나를
+// 쓴다. fixed 는 바꾸지 않는다.
+func AppendPolicyEnv(fixed []corev1.EnvVar, extra []npuv1alpha1.KV) []corev1.EnvVar {
+	out := make([]corev1.EnvVar, len(fixed), len(fixed)+len(extra))
+	copy(out, fixed)
+	for _, kv := range extra {
+		if slices.Contains(fixedEnvNames, kv.Name) ||
+			slices.ContainsFunc(fixed, func(e corev1.EnvVar) bool { return e.Name == kv.Name }) {
+			continue
+		}
+		out = append(out, corev1.EnvVar{Name: kv.Name, Value: kv.Value})
+	}
+	return out
 }
 
 // vendorNodeSelector 는 벤더/모델별 기본 노드 셀렉터를 반환한다.

@@ -3,8 +3,8 @@
 // 상세: fake client 기반. handleIdle 초기설치 분기, handleUpgradingJob(생성),
 //       handleValidatingJob(Job Complete+NDR→Uncordoning / 미완료→requeue /
 //       실패→Rollback), handleRollbackJob(재-Job / 이전버전 부재→Failed),
-//       daemonset 무영향(isJobMode) 검증.
-// 생성일: 2026-07-16 | 수정일: 2026-11-16
+//       daemonset 무영향(isJobMode), 지난 사이클이 남긴 완료 Job 의 재사용 금지 검증.
+// 생성일: 2026-07-16 | 수정일: 2026-11-30
 // ============================================================
 
 package upgrade
@@ -16,8 +16,11 @@ import (
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	v1alpha1 "kcloud-operator/api/v1alpha1"
 	"kcloud-operator/internal/driverjob"
@@ -701,4 +704,184 @@ func TestDeviceModelMatchesTreatsGenericAsWildcard(t *testing.T) {
 				tc.name, tc.deviceModel, tc.specModel, got, tc.want)
 		}
 	}
+}
+
+// ── 지난 사이클·단계가 남긴 끝난 Job ─────────────────
+// install·rollback Job 은 노드 이름으로 이름이 정해지고 끝난 뒤 TTL(600초) 동안 남는다. 성공한 설치 뒤 10분 안에
+// 드라이버가 내려가 self-heal 이 열리거나 같은 이름으로 노드를 다시 만들면, 같은 목표의 그 완료 Job 을 재사용해
+// 설치 없이 검증으로 가고 cordon·drain 뒤 검증 시한에 실패한다.
+
+// completedJob 은 완료 시각이 done 인 job 이다.
+func completedJob(job *batchv1.Job, done time.Time) *batchv1.Job {
+	ts := metav1.NewTime(done)
+	job.Status.Succeeded = 1
+	job.Status.Conditions = append(job.Status.Conditions,
+		batchv1.JobCondition{Type: batchv1.JobComplete, Status: corev1.ConditionTrue})
+	job.Status.CompletionTime = &ts
+	return job
+}
+
+// failedJobAt 은 done 에 Failed 조건이 선 job 이다.
+func failedJobAt(job *batchv1.Job, done time.Time) *batchv1.Job {
+	job.Status.Failed = 6
+	job.Status.Conditions = append(job.Status.Conditions, batchv1.JobCondition{
+		Type: batchv1.JobFailed, Status: corev1.ConditionTrue, LastTransitionTime: metav1.NewTime(done)})
+	return job
+}
+
+// 드라이버가 내려가 Idle 이 self-heal 사이클을 열면, 지난 사이클이 남긴 같은 목표의 완료 install Job 을 재사용하지
+// 않고 새 Job 을 만든다(InstallJobCreated).
+func TestSelfHealCycleRunsFreshInstallJob(t *testing.T) {
+	dus := makeJobDUS(v1alpha1.UpgradeStateIdle, verNew, verNew)
+	dus.Status.LastTransitionTime = metav1.NewTime(time.Now().Add(-time.Hour))
+	dip := makeJobDIP(verNew, imgNew, true, true)
+	stale := completedJob(driverjob.RenderInstallJob(dip, jNode, imgNew, verNew), time.Now().Add(-5*time.Minute))
+	sm := newUpgradeSMWithRecorder(dus, dip, kernel515Node(), makeNDRWithDriver(false, verNew), stale)
+
+	for i := 0; i < 12 && dus.Status.State != v1alpha1.UpgradeStateValidating; i++ {
+		if _, _, err := sm.TransitionState(context.Background(), dus, dip); err != nil {
+			t.Fatalf("TransitionState(%s): %v", dus.Status.State, err)
+		}
+	}
+	if dus.Status.State != v1alpha1.UpgradeStateValidating {
+		t.Fatalf("state=%q, Validating 기대(message %q)", dus.Status.State, dus.Status.Message)
+	}
+	if !hasEvent(drainEvents(sm), "InstallJobCreated") {
+		t.Error("InstallJobCreated 없음 — 지난 사이클의 완료 Job 을 재사용했다(설치 없이 검증)")
+	}
+	if job := installJobOf(t, sm); jobComplete(job) {
+		t.Error("완료된 옛 Job 이 그대로 남았다")
+	}
+}
+
+// Upgrading 의 재사용 판단은 Job 이 끝난 시각과 상태 진입 시각을 비교한다. 이 Upgrading 에서 만든 Job(진입 뒤
+// 완료 — 상태 저장 실패·operator 재시작 뒤 재진입)은 재사용한다. 진입 전에 끝난 Job(지난 사이클의 완료·실패, 또는
+// 재부팅 뒤 재진입에서 handleRebooting 의 삭제가 아직 반영되지 않은 재부팅 전 Job)은 지우고 새로 만든다.
+func TestHandleUpgradingJob_ReusesOnlyJobsOfThisState(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		entered time.Duration // 상태 진입 시각(지금 기준)
+		failed  bool
+		reuse   bool
+	}{
+		{"같은 상태 재진입(진입 뒤 완료)", -10 * time.Minute, false, true},
+		{"지난 사이클·재부팅 전에 끝난 Job", 0, false, false},
+		{"지난 사이클에 실패한 Job", 0, true, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ctx := context.Background()
+			dus := makeJobDUS(v1alpha1.UpgradeStateUpgrading, verOld, verNew)
+			dus.Status.LastTransitionTime = metav1.NewTime(time.Now().Add(c.entered))
+			dip := makeAptJobDIP(verNew, imgNew)
+			job := completedJob(driverjob.RenderInstallJob(dip, jNode, imgNew, verNew), time.Now().Add(-5*time.Minute))
+			if c.failed {
+				job = failedJobAt(driverjob.RenderInstallJob(dip, jNode, imgNew, verNew), time.Now().Add(-5*time.Minute))
+			}
+			sm := newUpgradeSMWithRecorder(dus, dip, job)
+
+			if _, _, err := sm.handleUpgradingJob(ctx, dus, dip); err != nil {
+				t.Fatalf("handleUpgradingJob: %v", err)
+			}
+			if c.reuse {
+				if dus.Status.State != v1alpha1.UpgradeStateValidating || !jobComplete(installJobOf(t, sm)) {
+					t.Errorf("state=%s — 이 상태의 Job 을 재사용해야 한다", dus.Status.State)
+				}
+				return
+			}
+			key := types.NamespacedName{Name: job.Name, Namespace: job.Namespace}
+			if err := sm.Get(ctx, key, &batchv1.Job{}); !apierrors.IsNotFound(err) || dus.Status.State != v1alpha1.UpgradeStateUpgrading {
+				t.Fatalf("state=%s err=%v — 옛 Job 을 지우고 Upgrading 에 머물러야 한다", dus.Status.State, err)
+			}
+			if _, _, err := sm.handleUpgradingJob(ctx, dus, dip); err != nil {
+				t.Fatalf("2차 handleUpgradingJob: %v", err)
+			}
+			if job := installJobOf(t, sm); !hasEvent(drainEvents(sm), "InstallJobCreated") || jobComplete(job) || jobFailed(job) {
+				t.Error("새 install Job 을 만들지 않았다")
+			}
+		})
+	}
+}
+
+// rollback 경로도 같은 규칙이다 — 이 Rollback 진입 전에 끝난 rollback 대상 Job(지난 롤백 시도)은 재사용하지 않고
+// 다시 만든다(그때 시도 횟수를 센다). 이 Rollback 에서 만든 Job 은 재사용하고 세지 않는다.
+func TestHandleRollbackJob_ReusesOnlyJobsOfThisState(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		entered time.Duration
+		reuse   bool
+	}{
+		{"같은 상태 재진입(진입 뒤 완료)", -10 * time.Minute, true},
+		{"이 Rollback 진입 전에 끝난 Job", 0, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ctx := context.Background()
+			dus := makeJobDUS(v1alpha1.UpgradeStateRollback, verOld, verNew)
+			dus.Status.PreviousVersion = verOld
+			dus.Status.LastTransitionTime = metav1.NewTime(time.Now().Add(c.entered))
+			dip := makeAptJobDIP(verNew, imgNew)
+			job := completedJob(driverjob.RenderRollbackJob(dip, jNode, imgNew, verOld), time.Now().Add(-5*time.Minute))
+			sm := newUpgradeSMWithRecorder(dus, dip, job)
+
+			for i := 0; i < 3 && dus.Status.State == v1alpha1.UpgradeStateRollback; i++ {
+				if _, _, err := sm.handleRollbackJob(ctx, dus, dip); err != nil {
+					t.Fatalf("handleRollbackJob: %v", err)
+				}
+			}
+			if dus.Status.State != v1alpha1.UpgradeStateValidating {
+				t.Fatalf("state=%s, Validating 기대", dus.Status.State)
+			}
+			wantAttempts := int32(1)
+			if c.reuse {
+				wantAttempts = 0
+			}
+			if dus.Status.RollbackAttempts != wantAttempts || jobComplete(installJobOf(t, sm)) != c.reuse {
+				t.Errorf("RollbackAttempts=%d complete=%v — 재사용=%v 기대", dus.Status.RollbackAttempts,
+					jobComplete(installJobOf(t, sm)), c.reuse)
+			}
+		})
+	}
+}
+
+// newSplitReaderSM 은 캐시(Client)에는 cached 가, API 서버(APIReader)에는 live 가 보이는 상태 기계다 — 캐시가
+// API 서버를 아직 따라오지 못한 순간을 흉내 낸다.
+func newSplitReaderSM(live []client.Object, cached ...client.Object) *UpgradeStateMachine {
+	sm := newUpgradeSMWithRecorder(cached...)
+	sm.APIReader = fake.NewClientBuilder().WithScheme(newUpgradeTestScheme()).WithObjects(live...).
+		WithStatusSubresource(&v1alpha1.DriverUpgradeState{}).Build()
+	return sm
+}
+
+// 재사용 판단은 캐시 없는 읽기(APIReader)로 한다. 재부팅 뒤 handleRebooting 이 지운 Job 이 캐시에 진행 중으로 남아
+// 보일 때 캐시를 믿으면 그 Job 을 재사용해 Validating 으로 가고, Job 이 사라진 뒤 새 Job 없이 검증 시한(기본 15분)까지
+// cordon 한 채 기다린다. 아래 SM 은 캐시(Client)에만 그 Job 이 있고 API 서버 쪽(APIReader)에는 없다.
+func TestReuseDecisionReadsLiveJob(t *testing.T) {
+	ctx := context.Background()
+	t.Run("install", func(t *testing.T) {
+		dus := makeJobDUS(v1alpha1.UpgradeStateUpgrading, verOld, verNew)
+		dip := makeAptJobDIP(verNew, imgNew)
+		cachedOnly := driverjob.RenderInstallJob(dip, jNode, imgNew, verNew) // 지워졌지만 캐시에 남은 진행 중 Job
+		sm := newSplitReaderSM(nil, cachedOnly)
+
+		if _, _, err := sm.handleUpgradingJob(ctx, dus, dip); err != nil {
+			t.Fatalf("handleUpgradingJob: %v", err)
+		}
+		if !hasEvent(drainEvents(sm), "InstallJobCreated") || dus.Status.Message == "install Job 재사용" {
+			t.Errorf("message=%q — 캐시에만 남은 Job 을 재사용했다", dus.Status.Message)
+		}
+	})
+	t.Run("rollback", func(t *testing.T) {
+		dus := makeJobDUS(v1alpha1.UpgradeStateRollback, verOld, verNew)
+		dus.Status.PreviousVersion = verOld
+		dip := makeAptJobDIP(verNew, imgNew)
+		cachedOnly := driverjob.RenderRollbackJob(dip, jNode, imgNew, verOld)
+		sm := newSplitReaderSM(nil, cachedOnly)
+
+		if _, _, err := sm.handleRollbackJob(ctx, dus, dip); err != nil {
+			t.Fatalf("handleRollbackJob: %v", err)
+		}
+		if dus.Status.RollbackAttempts != 1 || !hasEvent(drainEvents(sm), "RollbackStarted") {
+			t.Errorf("RollbackAttempts=%d message=%q — 캐시에만 남은 rollback Job 을 재사용했다",
+				dus.Status.RollbackAttempts, dus.Status.Message)
+		}
+	})
 }

@@ -160,7 +160,10 @@ type DriverSpec struct {
 	// +kubebuilder:default=daemonset
 	Mode string `json:"mode,omitempty"`
 
-	// (선택) 인스톨러 환경변수
+	// Env 는 설치기 컨테이너에 더할 환경변수입니다(install·rollback Job, daemonset 모드의 드라이버 컨테이너).
+	// operator 가 정하는 고정 변수 뒤에 붙습니다. 고정 변수 이름(RUN_MODE·DRIVER_VERSION·REBOOT_STRATEGY·
+	// VENDOR·ALLOW_DOWNGRADE·VERSION_SOURCE·SKIP_ON_PASSTHROUGH)인 항목은 어느 컨테이너에서나 무시합니다 — 그 값은
+	// 정책의 다른 필드로 정합니다.
 	Env []KV `json:"env,omitempty"`
 
 	// (선택) 시크릿 마운트(예: Furiosa APT 인증)
@@ -237,6 +240,9 @@ type JobOverrides struct {
 
 // KV는 단순 키-값 환경변수 표현입니다.
 type KV struct {
+	// Name 은 환경변수 이름입니다(영문자·숫자와 - . _ 만 쓰고 숫자로 시작할 수 없음).
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:Pattern=`^[-._a-zA-Z][-._a-zA-Z0-9]*$`
 	Name  string `json:"name"`
 	Value string `json:"value,omitempty"`
 }

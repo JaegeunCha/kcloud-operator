@@ -2,7 +2,7 @@
 // driver_upgrade.go: Driver Upgrade Controller Prometheus 메트릭
 // 상세: controller-runtime 메트릭 레지스트리를 사용하여 드라이버 업그레이드
 //       관련 메트릭(카운터, 히스토그램, 게이지)을 등록 및 제공
-// 생성일: 2026-04-13
+// 생성일: 2026-04-13 | 수정일: 2026-11-30
 // ============================================================
 
 package metrics
@@ -83,6 +83,7 @@ func SetUpgradeState(node, vendor, state string) {
 		"Idle", "UpgradeRequired", "PreFlight",
 		"Cordoning", "Draining", "Upgrading",
 		"Validating", "Uncordoning", "Rollback", "Failed",
+		"KernelNotAllowed",
 	}
 	for _, s := range allStates {
 		UpgradeState.WithLabelValues(node, vendor, s).Set(0)
