@@ -195,6 +195,7 @@ func TestHandleIdle_KernelNotInAllowlist_HeldRestoreAlsoStops(t *testing.T) {
 	dip := makeJobDIP(verNew, imgNew, true, true)
 	dip.Generation = 3
 	dus.Status.RolledBackVersion, dus.Status.RolledBackGeneration = verNew, 3
+	dus.Status.PreviousVersion = verOld // 복원 버전(heldRestoreVersion) — 없으면 복원이 아니라 설치 경로를 탄다
 	dip.Spec.KernelAllowlist = []string{"6.8.*"}
 	sm := newUpgradeSMWithRecorder(dus, dip, kernel515Node(), makeNDRWithDriver(false, verOld))
 

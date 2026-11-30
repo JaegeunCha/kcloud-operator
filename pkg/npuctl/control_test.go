@@ -231,7 +231,8 @@ func TestUpgradeVendor_목록밖버전은patch전에거절(t *testing.T) {
 			t.Fatalf("%s: UnverifiedVersionError 기대, got %v", ver, err)
 		}
 		wantList := []string{verifiedFromVersion, "580.178.04"}
-		if uv.Policy != "nvidia-gpu-ds" || uv.Model != "generic" || uv.Version != ver || !slices.Equal(uv.Verified, wantList) {
+		if uv.Policy != "nvidia-gpu-ds" || uv.Model != "generic" || uv.Version != ver ||
+			!slices.Equal(uv.Verified, wantList) {
 			t.Errorf("%s: 거절 내용 = %+v", ver, uv)
 		}
 	}

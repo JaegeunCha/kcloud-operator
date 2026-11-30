@@ -83,6 +83,15 @@ type DriverUpgradeStateStatus struct {
 	// PreviousImage는 롤백 시 복구할 이전 드라이버 컨테이너 이미지 전체 레퍼런스입니다.
 	// 빌드 접미사를 포함한 원본 이미지를 그대로 보존하기 위해 태그 치환 대신 원본 이미지를 저장합니다.
 	PreviousImage string `json:"previousImage,omitempty"`
+	// LastInstalledImage 는 이 노드에서 마지막으로 검증까지 마친 install·rollback Job 의 이미지다(Job 모드의 ngc
+	// 정책만 기록하고 그 밖에는 빈 값). 되돌릴 버전이 LastInstalledVersion 과 같고 저장소가 정책 이미지와 같으면 이
+	// 이미지로 롤백한다 — 새 정책 이미지에서 이전 버전 태그를 재구성하면 빌드 개정이 달라 없는 이미지가 나오거나 규칙
+	// 밖 태그는 재구성하지 못한다.
+	// +optional
+	LastInstalledImage string `json:"lastInstalledImage,omitempty"`
+	// LastInstalledVersion 은 이 노드에서 마지막으로 설치·검증한 드라이버 버전이다(LastInstalledImage 가 있으면 그 이미지의 버전).
+	// +optional
+	LastInstalledVersion string `json:"lastInstalledVersion,omitempty"`
 	// RollbackAttempts는 현재 업그레이드 사이클에서의 롤백 시도 횟수입니다.
 	// policy.UpgradePolicy.MaxRollbackAttempts(기본 3)를 초과하면 Failed로 전이합니다.
 	// 새 업그레이드 사이클 진입 시(handleIdle) 0으로 초기화됩니다.

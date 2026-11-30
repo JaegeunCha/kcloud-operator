@@ -99,8 +99,8 @@ const defaultIdleCooldown = 10 * time.Second
 // UpgradeStateMachine은 노드별 드라이버 업그레이드 상태 전이를 담당합니다.
 type UpgradeStateMachine struct {
 	client.Client
-	// APIReader 는 캐시 없는 읽기 경로다. install·rollback Job 의 재사용 판단이 이것으로 읽는다(liveReader, nil 이면
-	// 캐시 Client).
+	// APIReader 는 캐시 없는 읽기 경로다. install·rollback·reboot Job 의 재사용 판단, Validating 의 install Job 조회, 재부팅
+	// 시도를 세기 전의 DUS 신선도 확인(staleCopy)이 이것으로 읽는다(liveReader, nil 이면 캐시 Client).
 	APIReader client.Reader
 	Recorder  record.EventRecorder
 }
@@ -122,7 +122,7 @@ func (m *UpgradeStateMachine) TransitionState(
 	// reconcile 진입 시 broken PreviousImage 를 안전하게 정리한다.
 	// operator restart / 이전 버전 배포로 인해 plain tag (예: ":580.142") 가
 	// PreviousImage 에 잔류하는 경우 rollback 시 broken Pod 으로 회귀하는 것을 방지.
-	if state.Status.PreviousImage != "" && !isVerifiedBuildTag(state.Status.PreviousImage) {
+	if brokenPreviousImage(state, policy) {
 		logger.Info("Broken PreviousImage cleared for safety", "previousImage", state.Status.PreviousImage)
 		state.Status.PreviousImage = ""
 		if err := m.Status().Update(ctx, state); err != nil {
@@ -241,17 +241,31 @@ func (m *UpgradeStateMachine) holdAfterRollback(
 	return true
 }
 
-// canRestoreHeld 는 롤백 보류 기록이 있고 복원할 버전(currentVersion)을 알 때 true 다.
-// 보류 기록은 있는데 currentVersion 이 비면 복원할 버전을 모르므로 호출부는 정책 목표를 설치한다.
-func canRestoreHeld(state *v1alpha1.DriverUpgradeState, currentVersion string) bool {
-	return state.Status.RolledBackVersion != "" && currentVersion != ""
+// heldRestoreVersion 은 롤백 보류 중 자가 복구가 다시 설치할 버전이다 — 롤백이 복원하고 검증까지 마친 버전
+// (lastInstalledVersion), 그 기록이 없거나 보류 목표 자체면(롤백이 끝나지 못해 기록이 롤백 전 설치의 버전으로 남음)
+// 롤백 대상이던 previousVersion 이다. NDR 에서 동기화한 currentVersion 은 쓰지 않는다: 커널이 바뀌어 모듈이 내려간
+// 노드에서 detector 가 오래된 dpkg 값을 보고하면 없는 이미지를 설치하게 된다.
+// 보류가 없거나 복원 버전을 모르면 빈 값이고, 호출부는 정책 목표를 설치한다.
+func heldRestoreVersion(state *v1alpha1.DriverUpgradeState) string {
+	if state.Status.RolledBackVersion == "" {
+		return ""
+	}
+	if v := state.Status.LastInstalledVersion; v != "" && v != state.Status.RolledBackVersion {
+		return v
+	}
+	return state.Status.PreviousVersion
 }
 
 // startHeldRestore 는 롤백 보류 중 드라이버가 내려간 노드의 복구 사이클을 연다. 실패한 보류 목표가
 // 아니라 롤백이 복원한 버전(restored)을 다시 설치한다. 보류 기록과 previousVersion 은 남긴다 —
 // 재설치가 실패하면 같은 버전으로 롤백하고, 끝나면 보류가 그대로 이어진다.
-// 허용 목록(verifiedVersions)은 보지 않는다. 노드가 쓰던 버전이라 새 목표가 아니다.
-func (m *UpgradeStateMachine) startHeldRestore(state *v1alpha1.DriverUpgradeState, restored string) (bool, time.Duration, error) {
+// 허용 목록(verifiedVersions)은 보지 않는다. 노드가 쓰던 버전이라 새 목표가 아니다. 커널 게이트(kernelGate)는 다른 사이클
+// 진입점과 같이 먼저 본다.
+func (m *UpgradeStateMachine) startHeldRestore(ctx context.Context, state *v1alpha1.DriverUpgradeState,
+	policy *v1alpha1.DriverInstallPolicy, restored string) (bool, time.Duration, error) {
+	if wait, after, err := m.kernelGate(ctx, state, policy); err != nil || wait {
+		return wait, after, err
+	}
 	held := state.Status.RolledBackVersion
 	state.Status.DesiredVersion = restored
 	state.Status.PreviousVersion = restored
@@ -427,11 +441,8 @@ func (m *UpgradeStateMachine) handleIdle(
 			needInstall = notLoaded
 		}
 		if needInstall {
-			if canRestoreHeld(state, currentVersion) {
-				if wait, after, err := m.kernelGate(ctx, state, policy); err != nil || wait {
-					return wait, after, err
-				}
-				return m.startHeldRestore(state, currentVersion)
+			if restored := heldRestoreVersion(state); restored != "" {
+				return m.startHeldRestore(ctx, state, policy, restored)
 			}
 			// verifiedVersions 화이트리스트는 설치/복구에도 적용(안전).
 			if len(policy.Spec.VerifiedVersions) > 0 && !containsString(policy.Spec.VerifiedVersions, desiredVersion) {
@@ -1290,7 +1301,8 @@ func (m *UpgradeStateMachine) rebootMarkerIsFresh(ctx context.Context, state *v1
 	}
 	jobName := naming.InstallJobName(state.Spec.Vendor, state.Spec.Model, state.Spec.NodeName)
 	var job batchv1.Job
-	if err := m.Get(ctx, types.NamespacedName{Name: jobName, Namespace: driverjob.Namespace}, &job); err != nil ||
+	// 캐시 없이 읽는다 — 재부팅 뒤 지운 재부팅 전 Job 이 캐시에 남으면 그 완료 시각으로 마커를 fresh 로 읽는다.
+	if err := m.liveReader().Get(ctx, types.NamespacedName{Name: jobName, Namespace: driverjob.Namespace}, &job); err != nil ||
 		job.Status.CompletionTime == nil {
 		return firstReboot
 	}
@@ -1304,6 +1316,36 @@ func maxReboots(policy *v1alpha1.DriverInstallPolicy) int32 {
 		return policy.Spec.UpgradePolicy.MaxReboots
 	}
 	return 1
+}
+
+// clearFinishedRebootJob 은 이 RebootRequired 진입 전에 끝난 reboot Job 을 지우고 true 를 돌려준다(캐시 없는 읽기).
+// reboot Job 이름은 노드 단위로 같고 끝난 뒤 TTL 300초 동안 남는다 — 남겨 두면 같은 사이클의 다음 재부팅(MaxReboots>1)
+// 생성이 AlreadyExists 로 성공처럼 지나가 재부팅 없이 Rebooting 으로 가고, bootID 가 그대로라 시한 뒤 Failed 가 된다.
+// 없거나 이 상태에서 만든 Job(상태 저장 실패 뒤 재진입)이면 false 다.
+func (m *UpgradeStateMachine) clearFinishedRebootJob(ctx context.Context, state *v1alpha1.DriverUpgradeState) (bool, error) {
+	var job batchv1.Job
+	key := types.NamespacedName{Name: naming.RebootJobName(state.Spec.NodeName), Namespace: driverjob.Namespace}
+	if err := m.liveReader().Get(ctx, key, &job); err != nil {
+		return false, client.IgnoreNotFound(err)
+	}
+	if !finishedBeforeState(&job, state) {
+		return false, nil
+	}
+	if err := m.Delete(ctx, &job, client.PropagationPolicy(metav1.DeletePropagationBackground)); client.IgnoreNotFound(err) != nil {
+		return false, fmt.Errorf("지난 reboot Job 삭제 실패: %w", err)
+	}
+	return true, nil
+}
+
+// staleCopy 는 state 가 API 서버의 지금 DUS 보다 낡은 사본인지다(캐시 없는 읽기로 resourceVersion 비교). 시도 횟수를 센 뒤
+// 중간에 영속하고 부수 효과를 내는 handleRebootRequired 가 세기 전에 본다 — 그 pass 의 마지막 저장보다 먼저 중간 사본을
+// 캐시가 돌려주면 같은 시도를 한 번 더 세어 한도 초과 경고와 Failed 를 낸다(저장은 충돌로 버려진다).
+func (m *UpgradeStateMachine) staleCopy(ctx context.Context, state *v1alpha1.DriverUpgradeState) (bool, error) {
+	var live v1alpha1.DriverUpgradeState
+	if err := m.liveReader().Get(ctx, client.ObjectKeyFromObject(state), &live); err != nil {
+		return false, fmt.Errorf("DriverUpgradeState 조회 실패: %w", err)
+	}
+	return live.ResourceVersion != state.ResourceVersion, nil
 }
 
 // handleRebootRequired 는 안전 게이트 통과 후 재부팅을 트리거하고 Rebooting 으로 전이한다.
@@ -1325,6 +1367,17 @@ func (m *UpgradeStateMachine) handleRebootRequired(ctx context.Context, state *v
 		m.Recorder.Eventf(state, corev1.EventTypeWarning, "RebootExecutorUnsupported",
 			"kured executor 는 1차 미구현(후속 과제) — DIP.driver.rebootExecutor=Job 사용")
 		return true, 60 * time.Second, nil
+	}
+
+	// 지난 재부팅 시도가 남긴 reboot Job 은 지우고 다음 pass 에 다시 만든다(clearFinishedRebootJob). 시도 횟수를 세기
+	// 전에 본다 — 지우는 pass 는 세지 않는다.
+	if cleared, err := m.clearFinishedRebootJob(ctx, state); err != nil || cleared {
+		return true, 5 * time.Second, err
+	}
+
+	// 직전 pass 가 중간에 영속한 낡은 사본이면 세지 않는다(staleCopy) — 같은 재부팅을 다시 세면 한도를 넘는다.
+	if stale, err := m.staleCopy(ctx, state); err != nil || stale {
+		return true, 0, err
 	}
 
 	// 무한 재부팅 방지: 증가 후 초과 시 Failed.
@@ -1888,6 +1941,15 @@ func replaceImageTag(image string, newTag string) string {
 //   - 허용 "latest"     : latest 태그 (개발 환경)
 //   - 거부 plain semver : 580.126.09, 1.9.8-3, 590.48.01 — broken plain tag
 var verifiedBuildTagRegexp = regexp.MustCompile(`:(v[0-9]+|.+-v[0-9]+|latest)$`)
+
+// brokenPreviousImage 는 PreviousImage 가 검증 태그가 아니어서 정리할 값인지다. Job 모드 ngc 정책은 제외한다 — 그 값은
+// 검증 태그로 재구성했거나 이 노드가 설치를 마친 이미지(lastInstalledImage)라 규칙 밖 태그여도 맞다.
+func brokenPreviousImage(state *v1alpha1.DriverUpgradeState, policy *v1alpha1.DriverInstallPolicy) bool {
+	if state.Status.PreviousImage == "" || isVerifiedBuildTag(state.Status.PreviousImage) {
+		return false
+	}
+	return !isJobMode(policy) || !recordedImagePolicy(policy)
+}
 
 // isVerifiedBuildTag 는 image reference 의 태그가 검증된 빌드 태그인지 확인한다.
 // "<registry>/<repo>:<tag>" 형태의 image reference 에서 tag 부분을 추출해 검사.

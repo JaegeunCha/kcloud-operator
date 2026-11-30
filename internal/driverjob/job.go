@@ -36,6 +36,13 @@ const (
 	defaultActiveDeadlineSeconds   int64 = 1800 // 무한 hang 방지(DKMS 빌드 여유 30m)
 )
 
+// InstallContainerName 은 install·rollback Job 의 컨테이너 이름이다(상태 기계가 파드 상태를 찾는 키).
+const InstallContainerName = "driver-install"
+
+// ExitCodeVersionUnavailable 은 apt update 가 성공한 뒤에도 저장소에 요청한 드라이버 버전이 없을 때 설치기가 내는 종료
+// 코드다. images 저장소 driver-installer/nvidia·furiosa 설치기의 EXIT_VERSION_UNAVAILABLE 과 같아야 한다.
+const ExitCodeVersionUnavailable int32 = 4
+
 // RenderInstallJob 은 DriverInstallPolicy(벤더/모델/시크릿/JobOverrides 등 정책 소스) 로부터
 // nodeName(설치 대상, spec.nodeName 고정) 에 image(desired 또는 rollback 대상)·
 // version(DRIVER_VERSION env 목표값) 으로 install Job 을 빌드한다. 이름은
@@ -150,7 +157,7 @@ func renderJob(
 		Tolerations:   []corev1.Toleration{{Operator: corev1.TolerationOpExists}},
 		Containers: []corev1.Container{
 			{
-				Name:            "driver-install",
+				Name:            InstallContainerName,
 				Image:           image,
 				ImagePullPolicy: corev1.PullIfNotPresent,
 				Env:             env,

@@ -1,6 +1,6 @@
 // ============================================================
 // state_machine_rollback_hold_test.go: 롤백 뒤 같은 목표 재시도 보류와 롤백 보고 시험
-// 생성일: 2026-10-14 | 수정일: 2026-10-14
+// 생성일: 2026-10-14 | 수정일: 2026-11-30
 // ============================================================
 
 package upgrade
@@ -216,9 +216,8 @@ func TestRollbackHold_SelfHealSkipsAllowlistForRestoredVersion(t *testing.T) {
 	}
 }
 
-// 보류 기록은 있는데 currentVersion 이 비면 복원할 버전을 모른다. 종전처럼 정책 목표를 설치하고
-// 보류를 지운다.
-func TestRollbackHold_SelfHealWithoutCurrentVersionInstallsTarget(t *testing.T) {
+// 보류 기록은 있는데 복원한 버전(설치 기록·previousVersion)을 모르면 종전처럼 정책 목표를 설치하고 보류를 지운다.
+func TestRollbackHold_SelfHealWithoutRestoredVersionInstallsTarget(t *testing.T) {
 	dus := heldDUS()
 	dus.Status.CurrentVersion = ""
 	dip := makeJobDIP(verNew, imgNew, true, true)
@@ -506,5 +505,78 @@ func TestHandleRollback_DaemonSetExhaustedDoesNotCountRollback(t *testing.T) {
 	}
 	if d := counterValue(t, metrics.RollbackTotal.WithLabelValues("nvidia")) - before; d != 0 {
 		t.Errorf("롤백 지표 +%v, want 0", d)
+	}
+}
+
+// 보류 중 자가 복구는 롤백이 복원한 버전(설치 기록)을 다시 설치한다 — NDR 에서 동기화한 currentVersion 을 쓰면 안 된다.
+// 롤백(590.48.01 → 580.126.09) 뒤 커널 갱신 재부팅으로 모듈이 내려가면 detector 가 오래된 dpkg 값(570.86.10)을 보고해
+// currentVersion 이 570.86.10 이 되고, 그 버전을 설치하면 없는 이미지로 ImagePullBackOff·cordon 이 이어진다.
+func TestRollbackHold_SelfHealUsesInstallRecordNotNDRVersion(t *testing.T) {
+	const staleNDR, recordedImg = "570.86.10", "reg/nv:580.126.09-v15"
+	ctx := context.Background()
+	dus := makeJobDUS(v1alpha1.UpgradeStateIdle, staleNDR, verNew) // currentVersion 은 NDR 이 보고한 낡은 값
+	dus.Status.LastTransitionTime = metav1.NewTime(time.Now().Add(-time.Minute))
+	dus.Status.RolledBackVersion, dus.Status.RolledBackGeneration = verNew, heldGen
+	dus.Status.PreviousVersion = verOld
+	dus.Status.LastInstalledImage, dus.Status.LastInstalledVersion = recordedImg, verOld
+	pol := makeJobDIP(verNew, "reg/nv:590.48.01-v17", true, true)
+	pol.Generation = heldGen
+	sm := newUpgradeSMWithRecorder(dus, pol, makeUncordonedNode(), makeNDRWithDriver(false, staleNDR))
+
+	if _, _, err := sm.TransitionState(ctx, dus, pol); err != nil {
+		t.Fatalf("TransitionState: %v", err)
+	}
+	if dus.Status.State != v1alpha1.UpgradeStateRequired || dus.Status.DesiredVersion != verOld {
+		t.Fatalf("state=%s desired=%q, want UpgradeRequired/%s — NDR 의 낡은 버전을 복원 대상으로 썼다",
+			dus.Status.State, dus.Status.DesiredVersion, verOld)
+	}
+	dus.Status.State = v1alpha1.UpgradeStateUpgrading
+	if _, _, err := sm.handleUpgradingJob(ctx, dus, pol); err != nil {
+		t.Fatalf("handleUpgradingJob: %v", err)
+	}
+	if job := installJobOf(t, sm); jobContainerImage(job) != recordedImg || jobDriverVersion(job) != verOld {
+		t.Errorf("install Job image=%q version=%q, want 기록 이미지 %s·%s",
+			jobContainerImage(job), jobDriverVersion(job), recordedImg, verOld)
+	}
+}
+
+// heldRestoreVersion 은 보류가 있을 때만 값을 내고, 설치 기록이 있으면 그 버전(previousVersion 과 달라도), 없으면
+// previousVersion 이다.
+func TestHeldRestoreVersion(t *testing.T) {
+	for _, c := range []struct {
+		name               string
+		held, record, prev string
+		want               string
+	}{
+		{"기록이 previousVersion 과 다르면 기록", verNew, "570.86.10", verOld, "570.86.10"},
+		{"기록 없음 → previousVersion", verNew, "", verOld, verOld},
+		{"기록이 보류 목표면 previousVersion", verNew, verNew, verOld, verOld},
+		{"보류 없음 → 빈 값", "", verOld, verOld, ""},
+	} {
+		dus := makeJobDUS(v1alpha1.UpgradeStateIdle, "", "")
+		dus.Status.RolledBackVersion, dus.Status.LastInstalledVersion, dus.Status.PreviousVersion = c.held, c.record, c.prev
+		if got := heldRestoreVersion(dus); got != c.want {
+			t.Errorf("%s: heldRestoreVersion=%q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+// 롤백이 소진으로 Failed 가 된 뒤 손으로 복구한 노드는 Idle 로 돌아오지만 설치 기록은 롤백 전에 설치를 마친 보류 목표
+// 그대로일 수 있다. 그 뒤 모듈이 내려가면 보류 중 자가 복구는 그 기록(보류 목표)이 아니라 previousVersion 을 다시
+// 설치한다 — 기록을 따르면 되돌린 버전이 아니라 실패한 목표로 돌아가고 검증 뒤 보류도 풀린다.
+func TestRollbackHold_SelfHealIgnoresRecordOfHeldTarget(t *testing.T) {
+	dus := heldDUS()
+	dus.Status.PreviousVersion = verOld
+	dus.Status.LastInstalledImage, dus.Status.LastInstalledVersion = imgNew, verNew // 보류 목표의 설치 기록
+	dip := makeJobDIP(verNew, imgNew, true, true)
+	dip.Generation = heldGen
+	sm := newUpgradeSMWithRecorder(dus, dip, makeUncordonedNode(), makeNDRWithDriver(false, verOld))
+
+	if _, _, err := sm.TransitionState(context.Background(), dus, dip); err != nil {
+		t.Fatalf("TransitionState: %v", err)
+	}
+	if dus.Status.State != v1alpha1.UpgradeStateRequired || dus.Status.DesiredVersion != verOld {
+		t.Errorf("state=%s desired=%q, want UpgradeRequired/%s — 보류 목표를 복원 대상으로 썼다",
+			dus.Status.State, dus.Status.DesiredVersion, verOld)
 	}
 }
