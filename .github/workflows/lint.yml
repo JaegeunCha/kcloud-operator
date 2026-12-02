@@ -1,6 +1,6 @@
-# lint.yml: push·PR 시 golangci-lint 와 docs 경로 인용 실재 게이트를 돈다.
+# lint.yml: push·PR 시 golangci-lint, docs 경로 인용 실재 게이트, 이미지 수집기 자가시험을 돈다.
 # 상세: CRD embed 번들을 먼저 만들어야 golangci-lint 타입체크가 fresh clone 에서도 통과한다.
-# 생성일: 2025-07-04 | 수정일: 2026-11-16
+# 생성일: 2025-07-04 | 수정일: 2026-12-02
 name: Lint
 
 on:
@@ -30,6 +30,10 @@ jobs:
       # 기본 라인의 docs 를 들고 있지 않아, 기본 라인 문서를 가리키는 주석이 쉽게 생긴다.
       - name: Doc citation existence gate
         run: make doc-cite-check
+
+      # release.yml 의 이미지 실재 검사가 쓰는 수집기를 레지스트리 조회 없이 시험한다. 수집기는 PyYAML 을 쓴다.
+      - name: Image tag collector self-test
+        run: sudo apt-get update -y && sudo apt-get install -y python3-yaml && bash hack/image-tag-check_test.sh
 
       - name: Run linter
         uses: golangci/golangci-lint-action@v8

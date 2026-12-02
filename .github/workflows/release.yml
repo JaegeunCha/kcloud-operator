@@ -3,7 +3,7 @@
 # 상세: 태그는 `kcloud-operator/<appVersion>` 꼴(프로젝트 이정표 태그 vX.Y.Z 와 이름 공간 분리). 접두어를
 #       뗀 값이 Chart.yaml appVersion 과 어긋나면 발행 전에 실패시킨다. 차트 발행 전에 기본값 이미지가 레지스트리에
 #       있는지 확인한다. GitHub Release 는 만들지 않는다 — Releases 페이지는 프로젝트 관리자가 따로 큐레이션한다.
-# 생성일: 2026-09-09 | 수정일: 2026-11-16
+# 생성일: 2026-09-09 | 수정일: 2026-12-02
 # ============================================================
 name: Release
 
@@ -76,6 +76,15 @@ jobs:
           make docker-build IMG="${IMAGE}:${TAG}" \
             DOCKER_BUILD_ARGS="--build-arg SOURCE_URL=https://github.com/${GITHUB_REPOSITORY}"
           docker push "${IMAGE}:${TAG}"
+      # 차트 기본값이 당기는 이미지가 레지스트리에 모두 있어야 차트를 발행한다. operator 이미지는
+      # 바로 위 단계가 올리므로 이 검사는 그 뒤에 돈다. 부속 이미지(node-manager·설치기)가 아직
+      # 발행되지 않았으면 여기서 멈추고 차트는 올라가지 않는다.
+      - name: Install image check tools
+        run: sudo apt-get update -y && sudo apt-get install -y jq python3-yaml
+      - name: Image tag existence gate
+        run: make image-tag-check
+        env:
+          CHECK_REGISTRY: "1"
 
       - name: Package and push Helm chart
         run: |

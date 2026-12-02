@@ -185,6 +185,14 @@ doc-cite-check: ## 주석·values·워크플로가 가리키는 docs/*.md 경로
 	bash hack/doc-cite-check.sh --self-test
 	bash hack/doc-cite-check.sh
 
+.PHONY: image-tag-check
+image-tag-check: ## 차트가 당기는 이미지 태그의 레지스트리 실재 확인 (레지스트리 조회가 필요해 기본 게이트엔 꺼둔다. CHECK_REGISTRY=1 로 켠다, release.yml 은 항상 켠다).
+	@if [ "$${CHECK_REGISTRY:-0}" = "1" ]; then \
+		bash hack/image-tag-check.sh; \
+	else \
+		echo "image-tag-check: SKIP(CHECK_REGISTRY=1 로 켠다 — 미실행이며 통과 아님)"; \
+	fi
+
 .PHONY: lint
 lint: golangci-lint ## Run golangci-lint linter
 	$(GOLANGCI_LINT) run
