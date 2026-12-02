@@ -1,7 +1,7 @@
 // ============================================================
 // acceleratorpartitionpolicy_controller.go: ACPP reconciler — 상태머신·phase 집계
 // 상세: 벤더 backend 위임(RNGD full / NVIDIA discovery-only). RNGD apply = DS env 전역.
-// 생성일: 2026-07-23 | 수정일: 2026-10-14
+// 생성일: 2026-07-23 | 수정일: 2026-12-02
 // ============================================================
 package controller
 
@@ -501,27 +501,11 @@ func (r *AcceleratorPartitionPolicyReconciler) runNvidiaTarget(acpp *npuv1alpha1
 
 	// (4) hardware 변경 전제 — 진행 중(applyInFlight) 복구는 우리가 만든 Enabled MIG 상태로 차단하면 안 되므로 skip.
 	// mode 전환 저널만 남은 경우는 skip 하지 않는다 — GI 를 만들기 전이므로 cordon·idle 을 다시 확인해야 한다.
+	// 호스트 점유 점검도 진행 중 복구에서는 하지 않는다. 거기서 멈추면 GI 가 일부만 만들어진 GPU 와 cordon 을 운영자
+	// 조치까지 붙잡는다. 재적용이 "In use" 로 실패하면 rollback → (3.5) 종점 → cordon 복원으로 끝나는 쪽을 택한다.
 	if !isApplyInFlightPhase(rec.MigPhase) {
-		hw, herr := nvidia.CheckHardwareChange(t.Ctx, r.Client, t.NodeName, nvb.Targets())
-		if herr != nil {
-			return ts, herr
-		}
-		// cordon 주체는 정책이다. mode 가 이미 Enabled 인 노드는 유일한 cordon 주체인
-		// ensureMigModeEnabled 를 건너뛰므로, 여기서 cordon 을 남에게 맡기면 오지 않는 외부 주체를
-		// 기다리며 WaitingForDrain 을 영원히 반복한다. 진행 가능한 상태(mode Enabled + 관리 밖
-		// GI 없음)에서 cordon 만 없다면 스스로 잠근다. 배출은 하지 않으므로 GPU 를 쥔 pod 가 남아
-		// 있으면 아래 idle 전제가 그대로 걸러 "배출 대기" 로 정직하게 보고된다 — 달라지는 것은
-		// "누군가 cordon 해 주기를 기다리는" 상태가 더는 없다는 점이다.
-		if !hw.NodeCordoned && !hw.MigModeNotEnabled && !hw.MigUnsafe {
-			if cerr := r.cordonForApply(t.Ctx, acpp, t.NodeName, nvb.Targets()); cerr != nil {
-				return ts, cerr
-			}
-			hw.NodeCordoned = true
-		}
-		if reason, msg, blocked := nvidiaHWBlock(hw); blocked {
-			ts.Phase = npuv1alpha1.ACPPPhaseWaitingForDrain
-			setCond(&ts, npuv1alpha1.ACPPCondApplied, metav1.ConditionFalse, reason, msg, acpp.Generation)
-			return ts, nil
+		if blocked, gerr := r.gateHardwareChange(acpp, t, nvb, &ts); gerr != nil || blocked {
+			return ts, gerr
 		}
 	}
 
@@ -991,8 +975,8 @@ func nvidiaAlwaysBlock(a nvidia.AlwaysResult) (string, string, bool) {
 	return "", "", false
 }
 
-// nvidiaHWBlock 은 hardware 변경시-전제(cordon·MIG-safe·idle) 위반을 (reason,msg,blocked) 로 매핑한다.
-// 순서 주의: 장치 상태(mode·관리 밖 GI)를 cordon 보다 먼저 본다. 정책은 그 두 경우에 노드를 cordon
+// nvidiaHWBlock 은 hardware 변경시-전제(cordon·MIG-safe·호스트 점유·idle) 위반을 (reason,msg,blocked) 로 매핑한다.
+// 순서 주의: 장치 상태(mode·관리 밖 GI·호스트 점유·그 점검 실패)를 cordon 보다 먼저 본다. 정책은 그 경우에 노드를 cordon
 // 하지 않기로 되어 있으므로(진행 불가한 노드를 잠글 이유가 없다), cordon 을 먼저 보고하면 아무도 하지
 // 않을 조치를 지시하는 거짓 이유가 된다. cordon 은 정책이 스스로 취득하므로 !NodeCordoned 는
 // "cordon 이 먹지 않았다" 는 좁은 뜻으로만 남는다.
@@ -1003,12 +987,63 @@ func nvidiaHWBlock(h nvidia.HWResult) (string, string, bool) {
 		return npuv1alpha1.ReasonMigModeNotEnabled, "MIG mode must be pre-enabled on the target GPU", true
 	case h.MigUnsafe:
 		return npuv1alpha1.ReasonExistingMigConfiguration, "existing/unsafe mig state present", true
+	case h.HostBusy != "":
+		return npuv1alpha1.ReasonHostGPUInUse, "host processes hold the MIG target GPU device file (" + h.HostBusy +
+			"); MIG not applied. Stop those processes (host-installed NVML clients such as nv-hostengine are " +
+			"counted too); keep a display manager off across reboots (e.g. systemctl disable --now gdm, or " +
+			"systemctl set-default multi-user.target and systemctl isolate multi-user.target); the next " +
+			"reconcile re-checks", true
+	case h.HostCheckErr != "":
+		return npuv1alpha1.ReasonHostGPUCheckFailed, "could not check host processes on the MIG target GPU (" +
+			h.HostCheckErr + "); MIG not applied; the next reconcile re-checks", true
 	case !h.NodeCordoned:
 		return npuv1alpha1.ReasonNodeNotCordoned, "node not cordoned", true
 	case h.GPUBusy:
 		return npuv1alpha1.ReasonQuiesceRequired, "gpu workloads still running", true
 	}
 	return "", "", false
+}
+
+// gateHardwareChange 는 runNvidiaTarget (4) 의 hardware 변경시-전제를 확인하고, 막혔으면 status 를 기록한 뒤 true 를
+// 돌려준다. cordon 주체는 정책이다. mode 가 이미 Enabled 인 노드는 유일한 cordon 주체인 ensureMigModeEnabled 를
+// 건너뛰므로, 여기서 cordon 을 남에게 맡기면 오지 않는 외부 주체를 기다리며 WaitingForDrain 을 영원히 반복한다.
+// 장치 쪽 차단(mode·관리 밖 GI·호스트 점유·점유 점검 실패)이 없고 cordon 만 없다면(NodeNotCordoned) 스스로 잠근다.
+// 배출은 하지 않는다. 처음 잠글 때도, 호스트 점유 대기에서 풀었던 노드를 다시 잠글 때도 GPU 를 쥔 pod 가 남아
+// 있으면 idle 전제(GPUBusy)가 걸러 "배출 대기"(QuiesceRequired)로 보고되고, 그 pod 가 끝나면 진행한다.
+func (r *AcceleratorPartitionPolicyReconciler) gateHardwareChange(acpp *npuv1alpha1.AcceleratorPartitionPolicy, t partition.Target, nvb *nvidia.Backend, ts *npuv1alpha1.TargetStatus) (bool, error) {
+	hw, err := nvidia.CheckHardwareChange(t.Ctx, r.Client, t.NodeName, nvb.Targets())
+	if err != nil {
+		return false, err
+	}
+	if reason, _, _ := nvidiaHWBlock(hw); reason == npuv1alpha1.ReasonNodeNotCordoned {
+		if err = r.cordonForApply(t.Ctx, acpp, t.NodeName, nvb.Targets()); err != nil {
+			return false, err
+		}
+		hw.NodeCordoned = true
+	}
+	return r.waitOnHardwareBlock(t.Ctx, acpp, t.NodeName, ts, hw), nil
+}
+
+// waitOnHardwareBlock 은 hardware 변경시-전제 위반을 WaitingForDrain 으로 기록하고 true 를 돌려준다. 호스트 점유와
+// 그 점검 실패는 operator 가 풀 수 없어 status 와 함께 이벤트로도 알리고, 정책이 잠근 노드(mode 전환·이전 조정의
+// cordon)는 푼다 — 운영자 조치가 언제 끝날지 모르는 동안 노드를 unschedulable 로 두지 않는다. 운영자가 잠근
+// 노드는 그대로다. 점유가 풀리면 gateHardwareChange 가 다시 잠그고, 그사이 들어온 GPU pod 는 배출하지 않고 끝나기를 기다린다.
+func (r *AcceleratorPartitionPolicyReconciler) waitOnHardwareBlock(ctx context.Context, acpp *npuv1alpha1.AcceleratorPartitionPolicy, node string, ts *npuv1alpha1.TargetStatus, hw nvidia.HWResult) bool {
+	reason, msg, blocked := nvidiaHWBlock(hw)
+	if !blocked {
+		return false
+	}
+	if reason == npuv1alpha1.ReasonHostGPUInUse || reason == npuv1alpha1.ReasonHostGPUCheckFailed {
+		if r.Recorder != nil {
+			r.Recorder.Eventf(acpp, corev1.EventTypeWarning, reason, "node %s: %s", node, msg)
+		}
+		if err := r.restoreSchedulable(ctx, acpp, node); err != nil {
+			logf.FromContext(ctx).Error(err, "restore schedulable failed", "node", node)
+		}
+	}
+	ts.Phase = npuv1alpha1.ACPPPhaseWaitingForDrain
+	setCond(ts, npuv1alpha1.ACPPCondApplied, metav1.ConditionFalse, reason, msg, acpp.Generation)
+	return true
 }
 
 // ensureNodeOwnerLockUID 는 노드 annotation(migOwnerAnnotation)=uid 를 멱등 취득한다.

@@ -434,6 +434,25 @@ helm install kcloud-operator oci://<reg>/charts/kcloud-operator --version <v> \
   `Failed` 가 되고 사유에 패키지 이름이 남는다. 점검은 hold 를 바꾸지 않는다 — 확인·복구 절차는
   [INSTALL.md](INSTALL.md) 11절에 있다. `v8` 이하 설치기는 점검 스크립트가 없어 점검 Job 이
   `StartError` 로 끝나고, operator 는 경고 이벤트만 남긴 채 예전처럼 설치한다.
+- **MIG 적용 전 호스트 프로세스 확인**: operator 는 MIG GPU instance(GI)를 만들기 전에 그 GPU 의 장치 파일
+  (`/dev/nvidia<minor>`)을 연 호스트 프로세스를 찾는다. 파드 안 프로세스와 `nvidia-persistenced` 는 제외한다.
+  남은 프로세스가 있으면 GI 를 만들지 않고 `Applied` 조건을 `HostGPUInUse` 로 두며, 프로세스 이름·PID 를 조건
+  메시지와 Warning 이벤트에 남긴다. 확인을 하지 못하면(장치 번호를 찾지 못함, PID 1 의 fd 링크를 읽지 못함)
+  `HostGPUCheckFailed` 로 멈춘다. 둘 다 다음 조정에서 다시 확인한다.
+  - 근거: 2026년 10월 14일 A30 노드에서 GI 생성이 `In use by another client` 로 실패했을 때 gdm 세션
+    (gnome-shell·Xwayland)이 `/dev/nvidia*` 를 열고 있었다(A30 장치 파일인지는 확인하지 않았다). dcgm-exporter 를
+    멈추고 다시 시도해도 같은 실패였다. device plugin·dcgm-exporter 가 떠 있는 채로 MIG 적용은 통과해 왔다. CUDA 는
+    MIG mode 가 Enabled 이고 GI 가 없는 GPU 를 장치로 세지 않아 compute 컨텍스트가 생기지 않는다. 장치 파일 기준은
+    그래픽 컨텍스트 여부와 관계없이 이 점유를 잡는다.
+  - 호스트에 직접 설치한 NVML 클라이언트(nv-hostengine 등)도 장치 파일을 열므로 점유로 잡힌다. 이런 클라이언트가
+    GI 생성을 실제로 막는지는 확인하지 않았다. 적용하는 동안 멈춘다.
+  - 디스플레이 매니저는 재부팅 뒤에도 꺼져 있게 둔다(`systemctl disable --now gdm` 또는
+    `systemctl set-default multi-user.target`).
+  - 기다리는 동안 정책이 잠근 cordon(mode 전환 등)은 풀고, 운영자가 잠근 노드는 그대로 둔다. 점유가 풀리면
+    정책이 노드를 다시 잠그지만 파드를 배출하지는 않는다. 그사이 들어온 GPU 파드가 있으면 처음 잠글 때와 같이 그
+    파드가 끝날 때까지 `QuiesceRequired` 로 기다린 뒤 적용한다.
+  - 기다리는 시간에는 상한이 없다. 그 파드가 끝나지 않으면 조건 메시지가 `gpu workloads still running` 으로 남고
+    적용이 멈추므로, 운영자가 파드를 다른 노드로 옮기거나 지운다.
 - **레지스트리 도달성**: 다른 클러스터에 배포할 때 노드가 이미지 레지스트리에 도달 가능해야
   한다. 안 되면 파드가 `ImagePullBackOff` 로 멈춘다.
 - **CRD**: helm 자체는 `crds/` 의 CRD 를 삭제하지 않는다. 차트의 `post-delete` Job 이

@@ -1,8 +1,9 @@
 // ============================================================
 // observe.go: operator-driven MIG 관측 — privileged nsenter Job + fail-closed parse
 // 상세: detector 가 host nvidia-smi 실행 불가라, operator 가 kcloud-host-exec Job(nsenter)으로
-// MIG mode/geometry/lgip 를 per-PCI 관측해 Backend.WithObservations 로 in-memory 주입한다.
-// 생성일: 2026-07-27 | 수정일: 2026-10-11
+// MIG mode/geometry/lgip 와 그 GPU 장치 파일을 연 호스트 프로세스를 per-PCI 관측해
+// Backend.WithObservations 로 in-memory 주입한다.
+// 생성일: 2026-07-27 | 수정일: 2026-12-02
 // ============================================================
 package nvidia
 
@@ -11,6 +12,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -32,8 +34,11 @@ const (
 )
 
 // Observation 은 단일 GPU(PCI)의 operator-관측 MIG 상태다(fail-closed, ).
+// Holders 는 그 GPU 장치 파일을 연 호스트 프로세스("이름(PID)")이고, HoldersErr 는 그 검사를 하지 못한 사유다.
 type Observation struct {
 	PCI, ModeCurrent, ModePending, Geometry, LgipOutput, Err string
+	Holders                                                  []string
+	HoldersErr                                               string
 }
 
 // Observer 는 노드의 per-PCI MIG 상태를 관측하는 seam 이다(reconciler 가 fresh 관측을 Backend 에
@@ -336,9 +341,38 @@ func parseDelimitedMessage(msg string, pcis []string) []Observation {
 		mode := sectionBetween(block, "<<<MODE", ">>>MODE")
 		lgi := sectionBetween(block, "<<<LGI", ">>>LGI")
 		lgip := sectionBetween(block, "<<<LGIP", ">>>LGIP")
-		out = append(out, parseObservation(pci, mode, lgi, lgip))
+		o := parseObservation(pci, mode, lgi, lgip)
+		o.Holders, o.HoldersErr = parseHolders(sectionBetween(block, "<<<HOLD", ">>>HOLD"))
+		out = append(out, o)
 	}
 	return out
+}
+
+// parseHolders 는 HOLD 섹션의 "PID 이름" 줄을 "이름(PID)" 로, 상한을 넘어 개수만 온 "+ N" 줄을 "N processes" 로
+// 바꾼다. 형식이 다른 줄("?" 로 시작하는 검사 실패 줄, 셸 오류)이 하나라도 있으면 그 줄을 사유로 돌려준다 —
+// 검사하지 못한 것을 점유 없음으로 읽지 않는다.
+func parseHolders(section string) ([]string, string) {
+	lines := strings.Split(section, "\n")
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		head, name, _ := strings.Cut(line, " ")
+		name = strings.TrimSpace(name)
+		_, pidErr := strconv.Atoi(head)
+		_, countErr := strconv.Atoi(name)
+		switch {
+		case head == "+" && countErr == nil:
+			out = append(out, name+" processes")
+		case pidErr == nil && name != "":
+			out = append(out, name+"("+head+")")
+		default:
+			return nil, line
+		}
+	}
+	return out, ""
 }
 
 // parsePCIHeader 는 "===PCI <pci>===" 행에서 pci 를 추출한다.
@@ -409,9 +443,30 @@ func renderObserveJob(name, nodeName string, pcis []string, image, namespace str
 	}
 }
 
-// observeScript 는 각 pci 에 대해 MODE/LGI/LGIP 섹션을 구분자로 감싸 termination-log 에 쓴다.
+// holderScan 은 호스트 네임스페이스에서 $1(PCI) GPU 의 장치 파일(/dev/nvidia<minor>)을 연 프로세스를 "PID 이름" 줄로
+// 낸다. GI 생성이 "In use by another client" 로 실패한 A30 노드의 기록에서 /dev/nvidia* 를 연 호스트 프로세스는 gdm
+// 세션(gnome-shell·Xwayland)이고(A30 장치 파일인지는 확인하지 않음), 같은 파일을 여는 dcgm-exporter·device plugin 은
+// GI 생성을 막지 않는다(deploy/helm/README.md Notes). CUDA 는 MIG Enabled·GI 없음 GPU 를 장치로 세지 않아 compute
+// 컨텍스트가 생기지 않는다. 장치 파일 기준은 그래픽 컨텍스트 여부와 관계없이 잡는다. 파드(kubepods cgroup)는 GPUBusy
+// 가 따로 보고해 빼고, GI 생성을 막지 않는 nvidia-persistenced 도 뺀다.
+const holderScan = `m=$(sed -n "s/^Device Minor:[[:space:]]*\([0-9]*\).*/\1/p" "/proc/driver/nvidia/gpus/$1/information" 2>/dev/null); ` +
+	`[ -n "$m" ] || { echo "? device minor not found for $1"; exit 0; }; ` +
+	// PID 1 의 fd 링크를 하나도 읽지 못하면(권한·LSM) 아래 스캔이 비어 점유 없음으로 읽히므로 점검 실패 줄을 낸다.
+	`[ -n "$(find /proc/1/fd -maxdepth 1 -lname "*" 2>/dev/null | head -n 1)" ] || { echo "? cannot read fd links of PID 1"; exit 0; }; ` +
+	// 한 프로세스가 장치 파일을 여러 번 열어도 한 줄만 낸다(sort -un).
+	`h=$(find /proc/[0-9]*/fd -maxdepth 1 -lname "/dev/nvidia$m" 2>/dev/null | cut -d/ -f3 | sort -un | while read -r p; do ` +
+	`grep -qs kubepods "/proc/$p/cgroup" && continue; ` +
+	// 이름은 comm 첫 줄 15바이트에서 영숫자·._:+- 만 남긴다(구분자·제어 문자가 섹션 형식·status·이벤트에 들어가지
+	// 않게). 비어 있으면 그 사이 끝난 프로세스라 건너뛴다. comm 은 15자에서 잘려 nvidia-persistenced 는 nvidia-persiste 다.
+	`c=$(head -n 1 "/proc/$p/comm" 2>/dev/null | cut -c 1-15 | tr -c "[:alnum:]._:+\n-" _); ` +
+	`case "$c" in ""|nvidia-persiste) continue;; esac; echo "$p $c"; done); ` +
+	// 9개 이상이면 "+ 개수" 한 줄만 낸다(termination-log 4096 바이트 한도).
+	`n=$(printf "%s\n" "$h" | grep -c .); if [ "$n" -gt 8 ]; then echo "+ $n"; else printf "%s\n" "$h"; fi`
+
+// observeScript 는 각 pci 에 대해 HOLD/MODE/LGI/LGIP 섹션을 구분자로 감싸 termination-log 에 쓴다.
 // multi-line -lgi/-lgip 를 위해 <<<SEC ... >>>SEC 마커로 감싸고, echo 로 마커가 항상 자기 행에
 // 오도록 보장한다. 전체 루프 출력을 termination-log 로 리다이렉트(4096B 한도 내, 보통 1 device).
+// HOLD 를 맨 앞에 두는 것은 출력이 한도에서 잘려도 점유 검사 결과가 남게 하려는 것이다.
 func observeScript(pcis []string) string {
 	var b strings.Builder
 	b.WriteString("for pci in")
@@ -420,6 +475,9 @@ func observeScript(pcis []string) string {
 	}
 	b.WriteString("; do\n")
 	b.WriteString("printf '===PCI %s===\\n' \"$pci\"\n")
+	b.WriteString("printf '<<<HOLD\\n'\n")
+	b.WriteString("nsenter --target 1 --mount --pid -- sh -c '" + holderScan + "' sh \"$pci\" 2>&1\n")
+	b.WriteString("echo; printf '>>>HOLD\\n'\n")
 	b.WriteString("printf '<<<MODE\\n'\n")
 	b.WriteString("nsenter --target 1 --mount --pid -- nvidia-smi -i \"$pci\" --query-gpu=mig.mode.current,mig.mode.pending --format=csv,noheader 2>&1\n")
 	b.WriteString("echo; printf '>>>MODE\\n'\n")

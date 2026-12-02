@@ -1,7 +1,7 @@
 // ============================================================
 // acceleratorpartitionpolicy_controller_test.go: ACPP reconciler envtest
 // 상세: happy-path(no-diff→Ready) — unified DS(dual-core)+NDR+RNGD 노드 시드.
-// 생성일: 2026-07-23 | 수정일: 2026-10-13
+// 생성일: 2026-07-23 | 수정일: 2026-12-02
 // ============================================================
 package controller
 
@@ -1195,6 +1195,9 @@ var _ = Describe("ACPP nvidia MIG journal", func() {
 		var n corev1.Node
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "nv-cordon-node"}, &n)).To(Succeed())
 		Expect(n.Spec.Unschedulable).To(BeTrue(), "operator must cordon the node itself for a GI apply")
+		var p corev1.Pod
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), &p)).To(Succeed())
+		Expect(p.DeletionTimestamp.IsZero()).To(BeTrue(), "처음 잠글 때는 배출하지 않는다")
 
 		By("배출이 끝나면 apply 가 진행되고, 종점에서 정책이 잠근 cordon 만 풀린다")
 		Expect(k8sClient.Delete(ctx, pod, client.GracePeriodSeconds(0))).To(Succeed())
@@ -1301,6 +1304,146 @@ var _ = Describe("ACPP nvidia MIG journal", func() {
 		var n corev1.Node
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "nv-unsafe-node"}, &n)).To(Succeed())
 		Expect(n.Spec.Unschedulable).To(BeFalse(), "진행할 수 없는 노드는 잠그지 않는다")
+	})
+
+	// 호스트 프로세스(gdm 의 gnome-shell 등)가 대상 GPU 장치 파일을 열고 있으면 GI 생성이 "In use by another
+	// client" 로 실패한다. 적용 전에 멈추고 status·이벤트로 프로세스와 할 일을 알린 뒤, 점유가 풀리면 진행한다.
+	It("stops before GI creation with HostGPUInUse while host processes hold the target GPU", func() {
+		wipeACPPs()
+		DeferCleanup(wipeACPPs)
+		sel := map[string]string{"kcloud.ai/nv-hostbusy": "true"}
+		seedNvidiaNode("nv-hostbusy-node", sel, false, a30Device("", "Enabled", "Enabled", ""))
+		DeferCleanup(func() { cleanupNvidia("nv-hostbusy-node") })
+
+		Expect(k8sClient.Create(ctx, mkNvidiaACPP("nv-hostbusy-acpp", sel))).To(Succeed())
+		steps := 0
+		r := nvidiaReconciler()
+		r.NvidiaExecFactory = func(client.Client) nvidia.Executor { return countingExec{&steps} }
+		r.NvidiaObserverFactory = func(client.Client) nvidia.Observer {
+			return fakeNvidiaObserver{override: []nvidia.Observation{{
+				PCI: nvPCI, ModeCurrent: "Enabled", ModePending: "Enabled", LgipOutput: lgipA30Test,
+				Holders: []string{"gnome-shell(2301)", "Xwayland(2455)"},
+			}}}
+		}
+		events := record.NewFakeRecorder(10)
+		r.Recorder = events
+		_, err := r.Reconcile(ctx, reconcileReq("nv-hostbusy-acpp"))
+		Expect(err).NotTo(HaveOccurred())
+
+		var got npuv1alpha1.AcceleratorPartitionPolicy
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "nv-hostbusy-acpp"}, &got)).To(Succeed())
+		Expect(got.Status.Phase).To(Equal(npuv1alpha1.ACPPPhaseWaitingForDrain))
+		Expect(condReasonOf(&got, npuv1alpha1.ACPPCondApplied)).To(Equal(npuv1alpha1.ReasonHostGPUInUse))
+		applied := apimeta.FindStatusCondition(got.Status.Targets[0].Conditions, npuv1alpha1.ACPPCondApplied)
+		Expect(applied.Message).To(ContainSubstring(nvPCI + ": gnome-shell(2301), Xwayland(2455)"))
+		Expect(applied.Message).To(ContainSubstring("systemctl disable --now gdm"))
+		Expect(applied.Message).To(ContainSubstring("nv-hostengine"), "호스트 NVML 클라이언트도 점유로 센다는 범위를 알린다")
+		Eventually(events.Events).Should(Receive(ContainSubstring("HostGPUInUse")))
+		Expect(steps).To(BeZero(), "점유가 있으면 GI 생성 명령을 실행하지 않는다")
+		var n corev1.Node
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "nv-hostbusy-node"}, &n)).To(Succeed())
+		Expect(n.Spec.Unschedulable).To(BeFalse(), "운영자 조치를 기다리는 노드는 잠그지 않는다")
+
+		By("점유가 풀리면 다음 조정에서 적용한다")
+		r.NvidiaObserverFactory = func(c client.Client) nvidia.Observer { return fakeNvidiaObserver{c: c} }
+		Eventually(func() string {
+			_, _ = r.Reconcile(ctx, reconcileReq("nv-hostbusy-acpp"))
+			var g npuv1alpha1.AcceleratorPartitionPolicy
+			_ = k8sClient.Get(ctx, types.NamespacedName{Name: "nv-hostbusy-acpp"}, &g)
+			return g.Status.Phase
+		}, "10s", "200ms").Should(Equal(npuv1alpha1.ACPPPhaseReady))
+		Expect(steps).To(BeNumerically(">", 0))
+	})
+
+	// mode 전환(cordon → -mig 1 → 재부팅)을 거친 노드에서 재부팅 뒤 호스트 점검이 실패하거나 디스플레이 매니저가 GPU 를
+	// 다시 잡으면, 운영자 조치를 기다리는 동안 정책이 잠근 cordon 을 풀어 둔다(풀지 않으면 노드가 무기한 unschedulable).
+	// 그사이 들어온 GPU pod 는 다시 잠글 때도 배출하지 않는다 — 처음 잠글 때와 같이 그 pod 가 끝나기를 기다린다.
+	It("releases the policy cordon while the host check blocks and waits for GPU pods without draining when it cordons again", func() {
+		wipeACPPs()
+		DeferCleanup(wipeACPPs)
+		sel := map[string]string{"kcloud.ai/nv-hostbusy-mode": "true"}
+		seedNvidiaNode("nv-hostbusy-mode-node", sel, false, a30Device("disabled", "Disabled", "Disabled", ""))
+		DeferCleanup(func() { cleanupNvidia("nv-hostbusy-mode-node") })
+
+		Expect(k8sClient.Create(ctx, mkNvidiaACPP("nv-hostbusy-mode-acpp", sel))).To(Succeed())
+		steps := 0
+		r := nvidiaReconciler()
+		r.NvidiaExecFactory = func(client.Client) nvidia.Executor { return countingExec{&steps} }
+		Eventually(func() string {
+			_, _ = r.Reconcile(ctx, reconcileReq("nv-hostbusy-mode-acpp"))
+			var g npuv1alpha1.AcceleratorPartitionPolicy
+			_ = k8sClient.Get(ctx, types.NamespacedName{Name: "nv-hostbusy-mode-acpp"}, &g)
+			return g.Status.Phase
+		}, "10s", "200ms").Should(Equal(npuv1alpha1.ACPPPhaseApplying))
+		var n corev1.Node
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "nv-hostbusy-mode-node"}, &n)).To(Succeed())
+		Expect(n.Spec.Unschedulable).To(BeTrue(), "mode 전환이 노드를 잠근다")
+		modeSteps := steps
+
+		var got npuv1alpha1.AcceleratorPartitionPolicy
+		observe := func(o nvidia.Observation, wantReason string) {
+			o.PCI, o.ModeCurrent, o.ModePending, o.LgipOutput = nvPCI, migModeEnabled, migModeEnabled, lgipA30Test
+			r.NvidiaObserverFactory = func(client.Client) nvidia.Observer {
+				return fakeNvidiaObserver{override: []nvidia.Observation{o}}
+			}
+			_, err := r.Reconcile(ctx, reconcileReq("nv-hostbusy-mode-acpp"))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "nv-hostbusy-mode-acpp"}, &got)).To(Succeed())
+			Expect(condReasonOf(&got, npuv1alpha1.ACPPCondApplied)).To(Equal(wantReason))
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "nv-hostbusy-mode-node"}, &n)).To(Succeed())
+		}
+		By("재부팅 뒤 점검 자체가 실패하면 점유와 다른 사유로 멈추고 mode 전환이 잠근 노드를 푼다")
+		observe(nvidia.Observation{HoldersErr: "? cannot read fd links of PID 1"}, npuv1alpha1.ReasonHostGPUCheckFailed)
+		Expect(got.Status.ApplyRecords[0].CordonedByPolicy).To(BeFalse())
+		Expect(n.Spec.Unschedulable).To(BeFalse(), "운영자 조치를 기다리는 동안 정책이 잠근 노드를 풀어 둔다")
+
+		By("풀린 동안 GPU pod 가 들어오고, 점검이 통과하면 다시 잠그되 그 pod 를 배출하지 않고 기다린다")
+		pod := gpuPodOn("nv-hostbusy-mode-pod", "nv-hostbusy-mode-node")
+		Expect(k8sClient.Create(ctx, pod)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, pod, client.GracePeriodSeconds(0)) })
+		observe(nvidia.Observation{}, npuv1alpha1.ReasonQuiesceRequired)
+		Expect(got.Status.ApplyRecords[0].CordonedByPolicy).To(BeTrue())
+		Expect(n.Spec.Unschedulable).To(BeTrue())
+		var p corev1.Pod
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), &p)).To(Succeed())
+		Expect(p.DeletionTimestamp.IsZero()).To(BeTrue(), "다시 잠글 때도 배출하지 않는다")
+
+		By("gdm 이 GPU 를 잡으면 HostGPUInUse 로 멈추고 정책이 잠근 노드를 다시 푼다")
+		observe(nvidia.Observation{Holders: []string{"gnome-shell(2301)"}}, npuv1alpha1.ReasonHostGPUInUse)
+		Expect(got.Status.ApplyRecords[0].CordonedByPolicy).To(BeFalse())
+		Expect(n.Spec.Unschedulable).To(BeFalse())
+		Expect(steps).To(Equal(modeSteps), "GI 생성 명령을 실행하지 않는다")
+	})
+
+	// 운영자가 정비로 잠근 노드는 호스트 점유 대기 중에도 풀지 않는다 — 정책이 푸는 것은 자기가 잠근 cordon 뿐이다.
+	It("keeps an operator cordon while host processes hold the target GPU", func() {
+		wipeACPPs()
+		DeferCleanup(wipeACPPs)
+		sel := map[string]string{"kcloud.ai/nv-hostbusy-opcordon": "true"}
+		seedNvidiaNode("nv-hostbusy-opcordon-node", sel, true, a30Device("", "Enabled", "Enabled", ""))
+		DeferCleanup(func() { cleanupNvidia("nv-hostbusy-opcordon-node") })
+
+		Expect(k8sClient.Create(ctx, mkNvidiaACPP("nv-hostbusy-opcordon-acpp", sel))).To(Succeed())
+		steps := 0
+		r := nvidiaReconciler()
+		r.NvidiaExecFactory = func(client.Client) nvidia.Executor { return countingExec{&steps} }
+		r.NvidiaObserverFactory = func(client.Client) nvidia.Observer {
+			return fakeNvidiaObserver{override: []nvidia.Observation{{
+				PCI: nvPCI, ModeCurrent: migModeEnabled, ModePending: migModeEnabled, LgipOutput: lgipA30Test,
+				Holders: []string{"gnome-shell(2301)"},
+			}}}
+		}
+		_, err := r.Reconcile(ctx, reconcileReq("nv-hostbusy-opcordon-acpp"))
+		Expect(err).NotTo(HaveOccurred())
+
+		var got npuv1alpha1.AcceleratorPartitionPolicy
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "nv-hostbusy-opcordon-acpp"}, &got)).To(Succeed())
+		Expect(condReasonOf(&got, npuv1alpha1.ACPPCondApplied)).To(Equal(npuv1alpha1.ReasonHostGPUInUse))
+		Expect(getApplyRecord(&got, "nv-hostbusy-opcordon-node").CordonedByPolicy).To(BeFalse())
+		var n corev1.Node
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "nv-hostbusy-opcordon-node"}, &n)).To(Succeed())
+		Expect(n.Spec.Unschedulable).To(BeTrue(), "운영자가 잠근 노드는 정책이 풀지 않는다")
+		Expect(steps).To(BeZero(), "점유가 있으면 GI 생성 명령을 실행하지 않는다")
 	})
 
 	// MIG mode 미enable 은 더 이상 "차단하고 운영자를 기다리는" 종점이 아니다 —
