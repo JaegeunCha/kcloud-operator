@@ -1,4 +1,4 @@
-<!-- INSTALL.md: kcloud-operator Helm 설치와 확인 절차 | 생성일: 2026-09-14 | 수정일: 2026-11-29 -->
+<!-- INSTALL.md: kcloud-operator Helm 설치와 확인 절차 | 생성일: 2026-09-14 | 수정일: 2026-12-02 -->
 
 # kcloud-operator 설치 · 확인 절차
 
@@ -29,7 +29,7 @@ serverVersion:
 
 | Service K8s | 차트 | 프리셋 | 설치용 values 주소 |
 |---|---|---|---|
-| 1.31~1.34 | 0.8.4 | `values-k8s1.34.yaml` | `release.yaml` 의 `1.31-1.34` 프로필 `valuesURL` |
+| 1.31~1.34 | 0.8.5 | `values-k8s1.34.yaml` | `release.yaml` 의 `1.31-1.34` 프로필 `valuesURL` |
 | 1.26~1.30 | 0.6.3 | `values-k8s1.28.yaml` | `release.yaml` 의 `1.26-1.30` 프로필 `valuesURL` |
 
 브랜치 주소(`release.yaml` 의 `valuesBrowseURL`)는 최신 내용을 사람이 확인할 때만 씁니다. 브랜치는 새 커밋이 들어오면 같은 주소가 다른 내용을 돌려주므로 설치에는 쓰지 않습니다.
@@ -37,7 +37,7 @@ serverVersion:
 values 주소는 이 문서에 적지 않고 `release.yaml` 에서 그대로 옮깁니다. 주소를 문서에 다시 적으면 프리셋을 고칠 때 문서만 옛 커밋에 남습니다.
 
 ```bash
-export CHART_VERSION=0.8.4
+export CHART_VERSION=0.8.5
 export VALUES_URL='<release.yaml 1.31-1.34 프로필의 valuesURL>'
 ```
 
@@ -96,7 +96,7 @@ helm template kcloud-operator oci://ghcr.io/openkcloud/charts/kcloud-operator \
   | grep -E "image:|kind:" | sort -u
 ```
 
-operator 이미지가 `ghcr.io/openkcloud/kcloud-operator:v0.8.4` 로 나오는지 봅니다. 목록에 DRA 드라이버 이미지 두 개가 함께 보이는데, 기본값이 꺼져 있어 실제로 배포되지는 않습니다. `kcloud-host-exec` 과 Tenstorrent device-plugin 은 차트가 아니라 operator 가 실행 중에 만들기 때문에 이 목록에 나오지 않습니다.
+operator 이미지가 `ghcr.io/openkcloud/kcloud-operator:v0.8.5` 로 나오는지 봅니다. 목록에 DRA 드라이버 이미지 두 개가 함께 보이는데, 기본값이 꺼져 있어 실제로 배포되지는 않습니다. `kcloud-host-exec` 과 Tenstorrent device-plugin 은 차트가 아니라 operator 가 실행 중에 만들기 때문에 이 목록에 나오지 않습니다.
 
 ## 5. 설치
 
@@ -181,7 +181,7 @@ kubectl get pods -A | grep -vE "Running|Completed"
 
 ### NVIDIA 드라이버 설치가 hold 된 패키지에 막힐 때
 
-노드 이미지가 `apt-mark hold` 로 묶어 둔 패키지를 드라이버 설치가 올려야 하면 apt 가 설치를 거절합니다. 차트 0.8.4 이상의 operator 는 설치기 `nvidia-driver-ds:v9` 이상을 쓰는 NVIDIA 정책(`driver.mode: job`, `driver.installer: apt`)에서, 노드를 cordon 하기 전에 설치 전 점검 Job 을 만들어 이 충돌을 먼저 찾습니다. 차트 0.8.4 의 설치기 기본 태그는 `v9` 입니다. 점검은 드라이버 패키지와, DKMS 빌드에 필요한 커널 헤더·빌드 도구(`build-essential`·`dkms`·`gcc`·`make`)를 함께 모의 설치합니다. 점검은 apt 목록만 갱신하고, 패키지를 설치·제거하거나 hold 를 바꾸지 않습니다. 충돌이 있으면 DriverUpgradeState 가 재시도 없이 `Failed` 로 끝나고, 사유에 hold 된 패키지 이름과 apt 의 거절 줄이 남습니다.
+노드 이미지가 `apt-mark hold` 로 묶어 둔 패키지를 드라이버 설치가 올려야 하면 apt 가 설치를 거절합니다. 차트 0.8.4 이상의 operator 는 설치기 `nvidia-driver-ds:v9` 이상을 쓰는 NVIDIA 정책(`driver.mode: job`, `driver.installer: apt`)에서, 노드를 cordon 하기 전에 설치 전 점검 Job 을 만들어 이 충돌을 먼저 찾습니다. 차트 0.8.5 의 설치기 기본 태그는 `v10` 입니다. 점검은 드라이버 패키지와, DKMS 빌드에 필요한 커널 헤더·빌드 도구(`build-essential`·`dkms`·`gcc`·`make`)를 함께 모의 설치합니다. 점검은 apt 목록만 갱신하고, 패키지를 설치·제거하거나 hold 를 바꾸지 않습니다. 충돌이 있으면 DriverUpgradeState 가 재시도 없이 `Failed` 로 끝나고, 사유에 hold 된 패키지 이름과 apt 의 거절 줄이 남습니다.
 
 ```bash
 kubectl npu driver status

@@ -1,36 +1,36 @@
 # ============================================================
-# image-manifest.yaml: 릴리스 세트 0.8.4 가 사용하는 컨테이너 이미지 전체 목록
+# image-manifest.yaml: 릴리스 세트 0.8.5 가 사용하는 컨테이너 이미지 전체 목록
 # 상세: 미러(air-gap)·감사용. condition 은 pull 조건,
 #       digest 는 ghcr.io/openkcloud 발행본 기준이다. `# 발행 뒤 갱신` 이 붙은 항목은 GHCR 에 아직 없는
-#       태그라 발행 전 빌드의 digest 를 적어 두고, 발행 뒤 hack/refresh-image-digests.sh 로 바꾼다.
-# 생성일: 2026-09-10 | 수정일: 2026-11-16
+#       태그라 발행 전 빌드의 digest 를 적거나 비워 두고, 발행 뒤 hack/refresh-image-digests.sh 로 바꾼다.
+# 생성일: 2026-09-10 | 수정일: 2026-12-02
 # ============================================================
-release: "0.8.4"
+release: "0.8.5"
 kcloud:  # global.registry 로 조립. 기본 ghcr.io/openkcloud
   - image: kcloud-operator
-    tag: v0.8.4
-    digest: sha256:19f9afd5fd8c1af9f3fd3ca1d727cb632985c6f1224ab5391b89d56b49a4865f
+    tag: v0.8.5
+    digest: ""  # 발행 뒤 갱신
     condition: 항상. pre-delete hook Job 도 이 이미지. K8s 1.26~1.30 프로파일은 v0.6.3-k8s1.28 이고 그 라인의 이미지 목록은 release/k8s-1.28 브랜치의 같은 파일에 있다
   - image: kcloud-node-manager
-    tag: "0.6.21"
-    digest: sha256:093a5f9cea5672811bdf0a77ef71924fe6702cabc605a3fcb80b143c3d4a5a92
+    tag: "0.6.22"
+    digest: ""  # 발행 뒤 갱신
     condition: 항상(전 노드 DaemonSet)
   - image: kcloud-host-exec
     tag: v0.1.0
     digest: sha256:683f5ad08fe608b4d49e03ac43324e2f30c0e2844613777d01ccf926778202e5
     condition: NVIDIA 노드 MIG 관측 Job, 재부팅 Job
   - image: nvidia-driver-ds
-    tag: v9
-    digest: sha256:d9ba05f505686793163576ad87fb09d5e2741795bf885d570dc2a68f31e5b4bc
+    tag: v10
+    digest: ""  # 발행 뒤 갱신
     condition: NVIDIA 노드 드라이버 설치 Job
   - image: furiosa-driver-ds
-    tag: v4
-    digest: sha256:058ac3c559e66db88602dd9e1dacea0d01db1a77668f99a2763d84ba33c39a5e
+    tag: v5
+    digest: ""  # 발행 뒤 갱신
     condition: Furiosa Warboy·RNGD 노드 드라이버 설치 Job
   - image: tenstorrent-driver-ds
-    tag: 2.11.0-v1
-    digest: sha256:25b76fa2fcfeb0ca487f04eff94e765587dabfc71d64566b92664ba5b574855a
-    condition: Tenstorrent 노드 드라이버 설치 Job (GHCR 발행 2026-09-22, workflow run 35671289211)
+    tag: 2.11.0-v2
+    digest: ""  # 발행 뒤 갱신
+    condition: Tenstorrent 노드 드라이버 설치 Job
   - image: kcloud-tt-device-plugin
     tag: v0.1.0
     digest: sha256:f9024eccf7e74f4d93859202251159b46b9965d2f5e53b84280d91c65fdf047a

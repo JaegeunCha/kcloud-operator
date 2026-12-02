@@ -1,4 +1,4 @@
-<!-- README.md: kcloud operator 저장소 안내 — 빠른 설치, 버전과 릴리스, 지원 가속기, 빌드, 배포, CRD 목록, 개발 진입점 | 생성일: 2025-07-04 | 수정일: 2026-11-27 -->
+<!-- README.md: kcloud operator 저장소 안내 — 빠른 설치, 버전과 릴리스, 지원 가속기, 빌드, 배포, CRD 목록, 개발 진입점 | 생성일: 2025-07-04 | 수정일: 2026-12-02 -->
 <!-- cdocs-profile: blog -->
 
 # kcloud operator
@@ -19,7 +19,7 @@ Kubernetes 버전에 맞는 명령 하나를 고릅니다.
 ```bash
 # Kubernetes 1.31~1.34
 helm upgrade --install kcloud-operator oci://ghcr.io/openkcloud/charts/kcloud-operator \
-  --version 0.8.4 -n kcloud --create-namespace \
+  --version 0.8.5 -n kcloud --create-namespace \
   -f https://raw.githubusercontent.com/openkcloud/kcloud-operator/main/deploy/helm/values-k8s1.34.yaml
 
 # Kubernetes 1.26~1.30
@@ -50,7 +50,7 @@ helm uninstall kcloud-operator -n kcloud         # 가속기를 쓰는 Pod 가 �
 
 | Kubernetes | 브랜치 | 현재 세트 | git 태그 |
 |---|---|---|---|
-| 1.31~1.34 | `main` | 차트 `0.8.4`, 이미지 `v0.8.4` | `kcloud-operator/v0.8.4` |
+| 1.31~1.34 | `main` | 차트 `0.8.5`, 이미지 `v0.8.5` | `kcloud-operator/v0.8.5` |
 | 1.26~1.30 | `release/k8s-1.28` | 차트 `0.6.3`, 이미지 `v0.6.3-k8s1.28` | `kcloud-operator/v0.6.3-k8s1.28` |
 
 [GitHub Releases](https://github.com/openkcloud/kcloud-operator/releases) 는 1.31~1.34 라인 번호로 만들고, 같은 날 발행한 1.26~1.30 라인 세트는 같은 Release 본문에 함께 적습니다. v0.1.0·v0.1.5 Release 는 openKcloud 통합 릴리스 번호를 따랐고, v0.1.5 는 차트 `npu-operator` 0.5.16 에 해당합니다.
@@ -117,7 +117,7 @@ cd cmd/kubectl-npu && go build -o kubectl-npu .
 
 ```bash
 helm upgrade --install kcloud-operator oci://ghcr.io/openkcloud/charts/kcloud-operator \
-  --version 0.8.4 -n kcloud --create-namespace \
+  --version 0.8.5 -n kcloud --create-namespace \
   -f deploy/helm/values-k8s1.34.yaml
 ```
 

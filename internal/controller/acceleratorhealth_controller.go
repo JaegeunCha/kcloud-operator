@@ -4,7 +4,7 @@
 // status·격리 라벨·AcceleratorOperation 생성 셋뿐이다 — 장치·DaemonSet·ConfigMap·재부팅은
 // 안 건드린다. 수집이 이 파일에 있는 이유: internal/health 는 internal/partition 을 import
 // 할 수 없어, 이 컨트롤러가 mutation 금지 계약을 컴파일 그래프로 강제하며 수집을 맡는다.
-// 생성일: 2026-08-04 | 수정일: 2026-11-16
+// 생성일: 2026-08-04 | 수정일: 2026-12-02
 // ============================================================
 package controller
 
