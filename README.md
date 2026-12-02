@@ -1,4 +1,4 @@
-<!-- README.md: kcloud operator 저장소 안내 — 지원 가속기, 빌드, 배포, CRD 목록, 개발 진입점 | 생성일: 2025-07-04 | 수정일: 2026-12-01 -->
+<!-- README.md: kcloud operator 저장소 안내 — 빠른 설치, 버전과 릴리스, 지원 가속기, 빌드, 배포, CRD 목록, 개발 진입점 | 생성일: 2025-07-04 | 수정일: 2026-12-02 -->
 <!-- cdocs-profile: blog -->
 
 # kcloud operator
@@ -17,9 +17,9 @@ operator 는 그 결과인 `NodeDeviceReport` 와 `kcloud.ai/*` 노드 라벨을
 Kubernetes 버전에 맞는 명령 하나를 고릅니다.
 
 ```bash
-# Kubernetes 1.31+
+# Kubernetes 1.31~1.34
 helm upgrade --install kcloud-operator oci://ghcr.io/openkcloud/charts/kcloud-operator \
-  --version 0.8.4 -n kcloud --create-namespace \
+  --version 0.8.5 -n kcloud --create-namespace \
   -f https://raw.githubusercontent.com/openkcloud/kcloud-operator/main/deploy/helm/values-k8s1.34.yaml
 
 # Kubernetes 1.26~1.30
@@ -44,6 +44,25 @@ helm uninstall kcloud-operator -n kcloud         # 가속기를 쓰는 Pod 가 �
 
 ---
 
+## 🏷️ 버전과 릴리스
+
+릴리스 번호는 차트 `version`·`appVersion`·operator 이미지 태그가 함께 쓰는 세트 번호입니다. Kubernetes 버전에 따라 두 라인으로 나뉩니다.
+
+| Kubernetes | 브랜치 | 현재 세트 | git 태그 |
+|---|---|---|---|
+| 1.31~1.34 | `main` | 차트 `0.8.5`, 이미지 `v0.8.5` | `kcloud-operator/v0.8.5` |
+| 1.26~1.30 | `release/k8s-1.28` | 차트 `0.6.4`, 이미지 `v0.6.4-k8s1.28` | `kcloud-operator/v0.6.4-k8s1.28` |
+
+[GitHub Releases](https://github.com/openkcloud/kcloud-operator/releases) 는 1.31~1.34 라인 번호로 만들고, 같은 날 발행한 1.26~1.30 라인 세트는 같은 Release 본문에 함께 적습니다. v0.1.0·v0.1.5 Release 는 openKcloud 통합 릴리스 번호를 따랐고, v0.1.5 는 차트 `npu-operator` 0.5.16 에 해당합니다.
+
+operator 가 배포하는 부속 이미지의 태그 묶음은 [kcloud-operator-images Releases](https://github.com/openkcloud/kcloud-operator-images/releases) 에, 여러 저장소를 묶은 openKcloud 통합 릴리스는 [openkcloud/openkcloud](https://github.com/openkcloud/openkcloud/releases) 에 있습니다.
+
+### Kubernetes 버전별 확인
+
+이 브랜치의 차트(0.6.x)는 Kubernetes 1.28 클러스터에서 시험했습니다. 0.6.2 는 설치를 확인했고, 0.6.3 은 NVIDIA A30 노드의 드라이버 설치·업그레이드 시험 5건 중 3건이 통과했습니다. 실패한 2건은 설치기 `nvidia-driver-ds:v1` 이 정책 버전이 아닌 같은 계열의 최신판을 설치한 것이 원인이고, 0.6.4 는 정책 버전을 고정해 설치하는 `v10` 을 기본 설치기로 씁니다. 호스트에 정책보다 높은 버전이 있을 때 노드를 비우기 전에 거부하는 판정은 이 라인에 없습니다. 0.6.4 는 아직 Kubernetes 1.28 클러스터에서 시험하지 않았습니다. 1.31~1.34 라인의 버전별 시험 결과는 `main` 브랜치 README 에 있습니다.
+
+---
+
 ## 🧩 지원 가속기
 
 | 가속기 | allocatable 리소스명 | node-manager 자동 라벨 | Helm 값 블록 |
@@ -61,7 +80,7 @@ NFD 설치 여부와도 무관합니다.
 
 ## 📋 Prerequisites
 
-- **Kubernetes**: `main` 브랜치 릴리스는 1.31+(1.34 까지 실측), `release/k8s-1.28` 브랜치 릴리스는 1.26~1.30(1.28 에서 실측).
+- **Kubernetes**: `main` 브랜치 릴리스는 1.31~1.34(1.34 미만은 0.8.5 이상), `release/k8s-1.28` 브랜치 릴리스는 1.26~1.30. 버전별 시험 결과는 [Kubernetes 버전별 확인](#kubernetes-버전별-확인) 에 있습니다.
 - **Helm**: 3.8+
 - **Container runtime**: containerd. 사설 HTTP 레지스트리를 쓰면 노드에 insecure-registry 설정 필요
 - **Go**: 1.24.5+ (소스 빌드 시, `go.mod`)
@@ -113,7 +132,7 @@ helm upgrade --install kcloud-operator oci://ghcr.io/openkcloud/charts/kcloud-op
 벤더의 공개 레지스트리(`nvcr.io`, `docker.io/furiosaai` 등)에서 받습니다. 소스 체크아웃에서 설치할  
 때는 차트 경로 `deploy/helm` 을 대신 지정합니다.
 
-위 명령은 이 브랜치(`release/k8s-1.28`)의 체크아웃에서 쓰는 형태입니다. K8s 1.31+ 클러스터에는  
+위 명령은 이 브랜치(`release/k8s-1.28`)의 체크아웃에서 쓰는 형태입니다. K8s 1.31~1.34 클러스터에는  
 차트 0.8.x 와 `values-k8s1.34.yaml` 프리셋을 씁니다. 그 프리셋은 차트 0.8.x 를 담은 `main` 브랜치에  
 있고 이 차트(0.6.x)에는 없습니다 — 0.6.x 는 `kubeVersion` 으로 1.31 이상을 거절하므로 1.31+  
 클러스터에 설치되지 않습니다. 프리셋은 그 릴리스 라인의 operator 이미지 태그와 기능 토글을  

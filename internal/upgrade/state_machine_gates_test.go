@@ -1,10 +1,7 @@
 // state_machine_gates_test.go: idle cooldown defer + 사이클 앞 게이트(passthrough·kernel allowlist) 단위 테스트
-// 상세: 라이브 트리거(cordon/drain/driver 변경) 없이 순수 state-machine 분기를 fake client 로 검증.
-//   - IdleCooldown: Idle 진입 직후 재트리거 연기(IdleCooldownDeferred, 상태 불변).
-//   - Kernel allowlist: Idle 에서 사이클 전에 KernelNotAllowed 로 멈춤, 종점 탈출, PreFlight 안전망.
-//   - Passthrough: vfio-pci 예약 장치는 사이클 전에 PassthroughReserved 로 멈춤, 종점 탈출, PreFlight 안전망.
-//   - 차트 Warboy 기본 허용 커널.
-//
+// 상세: 라이브 트리거(cordon/drain/driver 변경) 없이 순수 state-machine 분기를 fake client 로 검증. IdleCooldown 은
+// Idle 진입 직후 재트리거 연기(상태 불변), kernel allowlist·passthrough 는 사이클 전 종점(KernelNotAllowed·
+// PassthroughReserved) 진입·탈출과 PreFlight 안전망을 본다. 차트 Warboy 기본 허용 커널도 고정한다.
 // 생성일: 2026-07-21 | 수정일: 2026-12-02
 package upgrade
 

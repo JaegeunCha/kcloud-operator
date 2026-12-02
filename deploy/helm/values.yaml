@@ -412,7 +412,7 @@ driverInstallPolicies:
       # idempotent skip + race-safe host module pool 재검사 + 강화된 NVRM regex
       # 가 적용된 -v173 (v17.3) 사용 권장. -v16 (legacy host install) 는 deprecated.
       # 기본값은 우분투 아카이브에 실재하는 버전이어야 한다. v4 이상 설치기는 이 버전을 고정 설치하고
-      # 저장소에 없으면 실패한다(580.159.03 은 2026-11-30 조회에서 Ubuntu 22.04 아카이브에 없었다).
+      # 저장소에 없으면 실패한다.
       version: "580.178.04"
       # registry 는 global.registry 로 조립됨 (repository 는 registry-relative path).
       repository: "nvidia-driver-ds"

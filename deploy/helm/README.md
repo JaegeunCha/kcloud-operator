@@ -4,9 +4,9 @@ NVIDIA GPU + Furiosa(Warboy/RNGD) + Tenstorrent Blackhole + Rebellions ATOM+ 를
 단일 Operator 로 관리하는 Kubernetes NPU/GPU Operator 의 Helm 차트.
 
 두 릴리스 라인이 있다. 이 디렉터리는 차트 0.6.x 로 Kubernetes 1.26~1.30 을 담당하고
-(프리셋 `values-k8s1.28.yaml`, 브랜치 `release/k8s-1.28`), 차트 0.8.x 가 Kubernetes 1.31+ 를
+(프리셋 `values-k8s1.28.yaml`, 브랜치 `release/k8s-1.28`), 차트 0.8.x 가 Kubernetes 1.31~1.34 를
 담당한다(프리셋 `values-k8s1.34.yaml`, `main` 브랜치). 그 프리셋은 이 차트에 없다 —
-`kubeVersion` 선언과 실재를 맞추려고 뺐다.
+`kubeVersion` 선언과 실재를 맞추려고 뺐다. 1.34 미만 클러스터에 차트 0.8.x 를 쓸 때는 0.8.5 이상을 쓴다.
 
 프리셋을 raw URL 로 줄 때 브랜치 주소는 최신 내용을 확인하는 용도다. Magnum 같은 운영
 자동화는 `deploy/integration/release.yaml` 의 커밋 SHA 로 고정된 `valuesURL` 을 쓴다.
@@ -373,7 +373,9 @@ helm install kcloud-operator oci://<reg>/charts/kcloud-operator --version <v> \
 - **NVIDIA hold 충돌**: 노드 이미지가 `apt-mark hold` 로 묶은 패키지가 드라이버 설치를 막으면 설치기
   `nvidia-driver-ds:v9` 이상은 종료 코드 3 으로 끝나고 막은 패키지를 종료 메시지에 남긴다. 이 차트의 operator 는
   NVIDIA apt 정책의 install Job 이 이 코드로 끝나면 재시도하지 않고 Job 을 지운 뒤, 이전 버전이 있고
-  `rollbackOnFailure` 면 롤백하고 아니면 `Failed` 로 끝내며 사유에 그 메시지를 남긴다. 차트 0.8.4 이상과 달리 설치
+  `rollbackOnFailure` 면 롤백하고 아니면 `Failed` 로 끝내며 사유에 그 메시지를 남긴다. 이 처리는 Job 이 재시도
+  한도(`backoffLimit`)를 다 쓰기 전에 operator 가 종료 기록을 본 경우다. operator 가 멈춰 있다가 Job 이 이미 실패한
+  뒤에 보면 일반 install Job 실패로 처리되고 사유에 hold 패키지가 남지 않는다. 차트 0.8.4 이상과 달리 설치
   전 점검 Job 이 없어 이 충돌은 노드를 cordon·drain 한 뒤 install Job 에서 드러난다. operator 는 hold 를 바꾸지 않는다.
 - **MIG 적용 전 호스트 프로세스 확인**: operator 는 MIG GPU instance(GI)를 만들기 전에 그 GPU 의 장치 파일
   (`/dev/nvidia<minor>`)을 연 호스트 프로세스를 찾는다. 파드 안 프로세스와 `nvidia-persistenced` 는 제외한다.

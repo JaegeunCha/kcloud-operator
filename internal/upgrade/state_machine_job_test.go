@@ -1,10 +1,9 @@
 // ============================================================
 // state_machine_job_test.go: Job 모드 상태 핸들러 단위 테스트
-// 상세: fake client 기반. handleIdle 초기설치 분기, handleUpgradingJob(생성),
-//       handleValidatingJob(Job Complete+NDR→Uncordoning / 미완료→requeue /
-//       실패→Rollback), handleRollbackJob(재-Job / 이전버전 부재→Failed),
-//       daemonset 무영향(isJobMode), 지난 사이클이 남긴 완료 Job 의 재사용 금지 검증,
-//       install 컨테이너 종료 기록 선택(최근 기록·같은 이름 Job 의 옛 파드 제외), 설치기 계약 종료 코드(3·4).
+// 상세: fake client 기반. handleIdle 초기설치 분기, handleUpgradingJob(생성), handleValidatingJob(Job Complete+NDR→
+//       Uncordoning / 미완료→requeue / 실패→Rollback), handleRollbackJob(재-Job / 이전버전 부재→Failed), daemonset
+//       무영향(isJobMode), 지난 사이클이 남긴 완료 Job 의 재사용 금지, install 컨테이너 종료 기록 선택(최근 기록·같은
+//       이름 Job 의 옛 파드 제외), 설치기 계약 종료 코드(3·4).
 // 생성일: 2026-07-16 | 수정일: 2026-12-02
 // ============================================================
 
