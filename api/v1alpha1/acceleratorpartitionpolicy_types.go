@@ -1,7 +1,7 @@
 // ============================================================
 // acceleratorpartitionpolicy_types.go: AcceleratorPartitionPolicy CRD 타입
 // 상세: 이기종 가속기(RNGD/NVIDIA) 파티션 통합 인터페이스. spec + status 4축.
-// 생성일: 2026-07-23 | 수정일: 2026-11-16
+// 생성일: 2026-07-23 | 수정일: 2026-12-02
 // ============================================================
 package v1alpha1
 
@@ -328,6 +328,12 @@ const (
 	// ReasonEvidenceDisagreement 는 spec·장치·노드 보고·광고가 서로 다른 말을 해 commit 을
 	// 거부했다는 뜻이다. 재시도로 풀릴 수 있으므로 terminal 이 아니다.
 	ReasonEvidenceDisagreement = "EvidenceDisagreement"
+	// ReasonHostGPUInUse 는 호스트 프로세스(디스플레이 매니저 등)가 MIG 대상 GPU 장치 파일을 열고 있어
+	// GI 생성 전에 멈췄다는 뜻이다. 그 프로세스가 끝나면 다음 조정에서 다시 확인해 진행한다.
+	ReasonHostGPUInUse = "HostGPUInUse"
+	// ReasonHostGPUCheckFailed 는 그 호스트 프로세스 점검(장치 번호 조회·/proc fd 읽기)을 하지 못해 GI 생성 전에 멈췄다는
+	// 뜻이다. 점유 없음으로 간주하지 않고 다음 조정에서 다시 점검한다.
+	ReasonHostGPUCheckFailed = "HostGPUCheckFailed"
 	// 광고 붕괴 감시(monitorDrift) 사유 4종.
 	ReasonAdvertisementDrift           = "AdvertisementDrift"
 	ReasonAdvertisementDriftSuspected  = "AdvertisementDriftSuspected"

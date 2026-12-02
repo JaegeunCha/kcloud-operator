@@ -4,7 +4,7 @@
 //
 //	seam 으로 typed CommandStep 실행, Verify 는 verifier seam 으로 위임(stateless).
 //
-// 생성일: 2026-07-23 | 수정일: 2026-11-16
+// 생성일: 2026-07-23 | 수정일: 2026-12-02
 // ============================================================
 package nvidia
 
@@ -183,12 +183,16 @@ func (b *Backend) Discover(t partition.Target) (*partition.DiscoverResult, error
 		}
 		// MIG mode/geometry/lgip 소스: observations 주입시 관측에서(NDR MIG 필드 무시, ), 아니면 NDR.
 		mc, mp, geom, obsErr, lgip := d.MigModeCurrent, d.MigModePending, d.MigCurrentGeometry, d.MigObservationError, d.MigLgipOutput
+		// 호스트 점유는 관측 Job 만 본다 — NDR 에는 이 값이 없어 관측 주입이 없으면 비워 둔다.
+		var holders []string
+		var holdersErr string
 		if b.observations != nil {
 			obs, ok := b.observations[d.PCIeAddress]
 			if !ok {
 				obs = Observation{ModeCurrent: modeUnknown, ModePending: modeUnknown, Err: "no observation for device"}
 			}
 			mc, mp, geom, obsErr, lgip = obs.ModeCurrent, obs.ModePending, obs.Geometry, obs.Err, obs.LgipOutput
+			holders, holdersErr = obs.Holders, obs.HoldersErr
 		}
 		// MIG-capability 판정: observations 주입시 lgip profiles 유무로(detector model="generic" 우회, ),
 		// 관측 없으면 model regex(envtest fallback). A2 등 비-MIG 는 lgip 에 profile 이 없어 제외된다.
@@ -210,6 +214,7 @@ func (b *Backend) Discover(t partition.Target) (*partition.DiscoverResult, error
 			b.targets = append(b.targets, MigDevice{
 				PCI: d.PCIeAddress, ModeCurrent: mc, ModePending: mp,
 				Geometry: geom, ObsError: obsErr,
+				HostHolders: holders, HostHoldersErr: holdersErr,
 			})
 			if !unobservable {
 				profileSets = append(profileSets, profileMap(profiles))

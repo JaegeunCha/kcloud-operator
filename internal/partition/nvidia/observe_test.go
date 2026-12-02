@@ -1,11 +1,15 @@
 // ============================================================
-// observe_test.go: operator-driven MIG 관측 단위 테스트 — fail-closed parse + Job 렌더 + 구분자 파싱
-// 생성일: 2026-07-27
+// observe_test.go: operator-driven MIG 관측 단위 테스트 — fail-closed parse + Job 렌더 + 구분자 파싱·점유 검사 스크립트
+// 생성일: 2026-07-27 | 수정일: 2026-12-02
 // ============================================================
 package nvidia
 
 import (
+	"bufio"
+	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -139,14 +143,147 @@ func TestObserveJobRender(t *testing.T) {
 		t.Errorf("container must be privileged")
 	}
 	script := ctr.Command[len(ctr.Command)-1]
-	for _, want := range []string{"nsenter", obsTestPCI, "/dev/termination-log", "mig.mode.current"} {
+	for _, want := range []string{"nsenter", obsTestPCI, "/dev/termination-log", "mig.mode.current",
+		"<<<HOLD", "/proc/driver/nvidia/gpus/", "/proc/1/fd"} {
 		if !strings.Contains(script, want) {
 			t.Errorf("script missing %q:\n%s", want, script)
+		}
+	}
+	// 점유 검사는 sh -c '…' 안에 들어간다 — 따옴표가 어긋나면 Job 이 문법 오류로 끝난다. 바깥 검사는 작은따옴표
+	// 안을 문자열로만 보므로 안쪽 스크립트도 따로 검사한다.
+	for _, s := range []string{script, holderScan} {
+		if out, err := exec.Command("sh", "-n", "-c", s).CombinedOutput(); err != nil {
+			t.Errorf("script syntax: %v: %s\n%s", err, out, s)
 		}
 	}
 	if strings.Contains(script, "set -e") {
 		t.Errorf("observe script must NOT use set -e (must capture failed nvidia-smi as text)")
 	}
+}
+
+// TestHolderScan 은 holderScan 을 실제 /proc 스캔으로 실행한다. 장치 정보·장치 파일·cgroup 경로만 임시 디렉터리로 바꾸고
+// 그 파일을 연 프로세스를 띄워, 대상 minor 를 연 호스트 프로세스만 한 번씩 고르는지(다른 minor·kubepods cgroup·
+// nvidia-persistenced 제외), 이름의 구분자·제어 문자를 지우는지, 상한을 넘으면 개수만 내는지, 점검하지 못하면 "?" 줄을
+// 내는지 본다.
+func TestHolderScan(t *testing.T) {
+	for _, old := range []string{"/proc/driver/nvidia/gpus/", "/dev/nvidia", "/proc/1/fd", "/proc/$p/cgroup"} {
+		if !strings.Contains(holderScan, old) {
+			t.Fatalf("holderScan 에 %q 가 없어 경로를 바꿔 실행할 수 없다", old)
+		}
+	}
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// setup 은 Device Minor 7 인 information(withInfo 일 때)과 장치 파일 nvidia7·nvidia17, cgroup 파일을 둘 cg 를 둔
+	// 디렉터리를 만든다.
+	setup := func(t *testing.T, name string, withInfo bool) string {
+		dir := filepath.Join(base, name)
+		for _, d := range []string{filepath.Join(dir, "gpus", obsTestPCI), filepath.Join(dir, "cg")} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if withInfo {
+			info := "Model: \t\t NVIDIA A30\nBus Location: \t " + obsTestPCI + "\nDevice Minor: \t 7\n"
+			if err := os.WriteFile(filepath.Join(dir, "gpus", obsTestPCI, "information"), []byte(info), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, f := range []string{"nvidia7", "nvidia17"} {
+			if err := os.WriteFile(filepath.Join(dir, f), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return dir
+	}
+	// hold 는 path 를 fd 3·4 로 두 번 연 채 기다리는 셸을 띄운다. comm 은 자기 자신만 바꿀 수 있어 셸이 스스로 쓴다.
+	hold := func(t *testing.T, path, comm string) int {
+		cmd := exec.Command("sh", "-c", `exec 3<"$1" 4<"$1"; [ -z "$2" ] || printf "$2" > /proc/$$/comm; echo; read x`,
+			"sh", path, comm)
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = stdin.Close(); _ = cmd.Wait() })
+		if _, err := bufio.NewReader(stdout).ReadString('\n'); err != nil {
+			t.Fatalf("hold %s: %v", path, err)
+		}
+		return cmd.Process.Pid
+	}
+	// 시험은 root 가 아니라 PID 1 의 fd 를 읽지 못하므로 읽기 확인은 셸 자신의 fd 로 바꾼다. 프로세스의 cgroup 은
+	// <dir>/cg/<PID> 파일로 바꾼다(파일이 없으면 kubepods 가 아닌 것으로 본다).
+	scan := func(t *testing.T, dir, pid1FD string) string {
+		r := strings.NewReplacer("/proc/driver/nvidia/gpus/", dir+"/gpus/", "/dev/nvidia", dir+"/nvidia", "/proc/1/fd", pid1FD,
+			"/proc/$p/cgroup", dir+"/cg/$p")
+		out, err := exec.Command("sh", "-c", r.Replace(holderScan), "sh", obsTestPCI).CombinedOutput()
+		if err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	const selfFD = "/proc/$$/fd"
+
+	t.Run("아무도 열지 않으면 빈 출력", func(t *testing.T) {
+		if got := scan(t, setup(t, "idle", true), selfFD); got != "" {
+			t.Errorf("got %q, want empty", got)
+		}
+	})
+	t.Run("대상 minor 를 연 호스트 프로세스만 한 번, 이름 정리", func(t *testing.T) {
+		dir := setup(t, "busy", true)
+		pid := hold(t, dir+"/nvidia7", `a>>>HOLD\033b`)
+		hold(t, dir+"/nvidia7", "nvidia-persistenced")
+		hold(t, dir+"/nvidia17", "")
+		for p, cg := range map[int]string{
+			pid:                         "0::/system.slice/gdm.service",
+			hold(t, dir+"/nvidia7", ""): "0::/kubepods.slice/kubepods-burstable.slice/cri-containerd-0.scope",
+		} {
+			if err := os.WriteFile(filepath.Join(dir, "cg", fmt.Sprint(p)), []byte(cg+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got, want := scan(t, dir, selfFD), fmt.Sprintf("%d a___HOLD_b", pid); got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	})
+	t.Run("9개 이상이면 개수만", func(t *testing.T) {
+		dir := setup(t, "many", true)
+		for range 9 {
+			hold(t, dir+"/nvidia7", "")
+		}
+		if got := scan(t, dir, selfFD); got != "+ 9" {
+			t.Errorf("got %q, want %q", got, "+ 9")
+		}
+	})
+	t.Run("장치 번호를 못 찾으면 점검 실패 줄", func(t *testing.T) {
+		if got, want := scan(t, setup(t, "noinfo", false), selfFD), "? device minor not found for "+obsTestPCI; got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	})
+	t.Run("PID 1 의 fd 링크를 못 읽으면 점검 실패 줄", func(t *testing.T) {
+		dir := setup(t, "nofd", true)
+		hold(t, dir+"/nvidia7", "")
+		// 디렉터리가 없는 경우와, 디렉터리는 열려도 읽히는 링크가 없는 경우(링크가 아닌 파일만 둔 디렉터리로 흉내 낸다).
+		plain := filepath.Join(dir, "plain-fd")
+		if err := os.MkdirAll(plain, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(plain, "0"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, fd := range []string{dir + "/no-such-fd", plain} {
+			if got, want := scan(t, dir, fd), "? cannot read fd links of PID 1"; got != want {
+				t.Errorf("%s: got %q, want %q", fd, got, want)
+			}
+		}
+	})
 }
 
 // TestChunkPCIsKeepsOneDevicePerJob 은 관측 Job 하나가 장치 하나만 담는지 고정한다.
