@@ -4,7 +4,7 @@
 // 갈라져도 아무 데서도 실패하지 않아(appVersion=v0.5.79 인 채 v0.5.103 이 도는 상태가 관측된 적이 있다) 선언값만
 // 보고 무엇이 떠 있는지 판단하면 틀린다. 이 시험은 "chart 가 스스로에 대해 일관된가" 만 보고, 클러스터에 실제로
 // 무엇이 떠 있는지는 라이브 검증의 몫이다(여기서 클러스터를 조회하지 않는다).
-// 생성일: 2026-08-06 | 수정일: 2026-11-16
+// 생성일: 2026-08-06 | 수정일: 2026-12-02
 // ============================================================
 package controller
 
@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -420,5 +421,45 @@ func TestEnvtestServerVersionWithinChartRange(t *testing.T) {
 	}
 	if got < floor || got >= ceil {
 		t.Fatalf("envtest API 서버 %s 가 차트 kubeVersion %q 범위 밖이다 — 지원 범위 안 서버로 시험해야 한다", v, decl)
+	}
+}
+
+// TestChartDefaultDriverVersionsVerified 는 차트 기본 정책의 driver.version 이 그 정책의 verifiedVersions 안에 있는지
+// 본다. 목록 밖이면 설치·재설치가 필요해지는 순간 UnverifiedVersion 으로 막힌다. 목록이 빈 정책과 버전이 빈 정책(호스트
+// 버전을 따르는 추적 전용)은 검증하지 않는 정책이라 건너뛴다.
+func TestChartDefaultDriverVersionsVerified(t *testing.T) {
+	raw, err := os.ReadFile("../../deploy/helm/values.yaml")
+	if err != nil {
+		t.Fatalf("values.yaml 읽기 실패: %v", err)
+	}
+	var v struct {
+		DriverInstallPolicies map[string]any `json:"driverInstallPolicies"`
+	}
+	if err := yaml.Unmarshal(raw, &v); err != nil {
+		t.Fatalf("values.yaml 파싱 실패: %v", err)
+	}
+	var checked int
+	for name, node := range v.DriverInstallPolicies {
+		b, err := yaml.Marshal(node)
+		if err != nil {
+			t.Fatalf("%s 재직렬화 실패: %v", name, err)
+		}
+		var p struct {
+			VerifiedVersions []string `json:"verifiedVersions"`
+			Driver           struct {
+				Version string `json:"version"`
+			} `json:"driver"`
+		}
+		if yaml.Unmarshal(b, &p) != nil || len(p.VerifiedVersions) == 0 || p.Driver.Version == "" {
+			continue
+		}
+		checked++
+		if !slices.Contains(p.VerifiedVersions, p.Driver.Version) {
+			t.Errorf("driverInstallPolicies.%s: driver.version %q 가 verifiedVersions %v 밖이다",
+				name, p.Driver.Version, p.VerifiedVersions)
+		}
+	}
+	if checked == 0 {
+		t.Fatal("verifiedVersions 와 driver.version 을 함께 가진 정책이 없다 — 대조가 비었으면 통과가 아니다")
 	}
 }

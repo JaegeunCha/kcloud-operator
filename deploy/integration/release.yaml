@@ -2,7 +2,7 @@
 # release.yaml: Magnum CAPI Add-on 이 kcloud-operator 를 설치할 때 고정하는 상수
 # 상세: 차트 주소·버전·Release 이름·namespace·지원 K8s 범위. B(kcloud-magnum-capi-helm)는
 #       이 값을 Add-on 설정에 그대로 옮긴다. 버전은 릴리스 태그마다 갱신된다.
-# 생성일: 2026-09-10 | 수정일: 2026-11-16
+# 생성일: 2026-09-10 | 수정일: 2026-12-02
 # ============================================================
 chart:
   ref: oci://ghcr.io/openkcloud/charts/kcloud-operator
@@ -32,11 +32,11 @@ kubernetesProfiles:
     valuesBrowseURL: https://raw.githubusercontent.com/openkcloud/kcloud-operator/main/deploy/helm/values-k8s1.34.yaml
     operatorTag: v0.8.4
   - range: "1.26-1.30"
-    chartVersion: "0.6.3"   # DRA 를 뺀 라인. 0.6.2 는 1.28 클러스터에서 검증, 0.6.3 은 렌더·시험으로만 확인
+    chartVersion: "0.6.4"   # DRA 를 뺀 라인. 0.6.2 는 1.28 클러스터에서 검증, 0.6.4 는 렌더·시험으로만 확인
     valuesFile: values-k8s1.28.yaml
-    valuesURL: https://raw.githubusercontent.com/openkcloud/kcloud-operator/5fe5394a11f5889b9fed0d53a4f8df3f261436f5/deploy/helm/values-k8s1.28.yaml
+    valuesURL: https://raw.githubusercontent.com/openkcloud/kcloud-operator/558576edbcaa11d5e036dad2eb78ee407da99268/deploy/helm/values-k8s1.28.yaml
     valuesBrowseURL: https://raw.githubusercontent.com/openkcloud/kcloud-operator/release/k8s-1.28/deploy/helm/values-k8s1.28.yaml
-    operatorTag: v0.6.3-k8s1.28
+    operatorTag: v0.6.4-k8s1.28
 inputs:
   # Magnum label 은 하나다. 벤더는 operator 가 노드 장치를 감지해 자동 배치한다.
   - name: kcloud_operator_enabled

@@ -1,31 +1,32 @@
 # ============================================================
-# image-manifest.yaml: 릴리스 세트 0.6.3(K8s 1.26~1.30 라인)이 사용하는 컨테이너 이미지 전체 목록
+# image-manifest.yaml: 릴리스 세트 0.6.4(K8s 1.26~1.30 라인)이 사용하는 컨테이너 이미지 전체 목록
 # 상세: 미러(air-gap)와 감사용. condition 은 어떤 상황에서 실제로 pull 되는지다.
-#       digest 는 ghcr.io/openkcloud 발행본의 매니페스트 digest 다. 벤더 이미지는 upstream 그대로이며
+#       digest 는 ghcr.io/openkcloud 발행본의 매니페스트 digest 다. `# 발행 뒤 갱신` 이 붙은 항목은 GHCR 에 아직 없는
+#       태그라 비워 두고 발행 뒤 바꾼다. 벤더 이미지는 upstream 그대로이며
 #       global.vendorRegistry 를 채우면 <미러>/<org>/<image> 로 조립된다.
-# 생성일: 2026-09-10 | 수정일: 2026-11-16
+# 생성일: 2026-09-10 | 수정일: 2026-12-02
 # ============================================================
-release: "0.6.3"
+release: "0.6.4"
 kcloud:  # global.registry 로 조립. 기본 ghcr.io/openkcloud
   - image: kcloud-operator
-    tag: v0.6.3-k8s1.28
-    digest: sha256:1513a2839179a3ad8374edf58e912b69c595b011373a6fc4dcf21341238005af
-    condition: 항상. pre-delete hook Job 도 이 이미지. K8s 1.26~1.30 프로파일은 v0.6.3-k8s1.28 (digest 발행 뒤 갱신, 나머지 이미지는 동일)
+    tag: v0.6.4-k8s1.28
+    digest: ""  # 발행 뒤 갱신
+    condition: 항상. pre-delete hook Job 도 이 이미지
   - image: kcloud-node-manager
-    tag: "0.6.20"
-    digest: sha256:1dc6874f0f0e939854f1d0ac93ced56b59c2d16a248486710e4e5a565691c1cb
+    tag: "0.6.22"
+    digest: ""  # 발행 뒤 갱신
     condition: 항상(전 노드 DaemonSet)
   - image: kcloud-host-exec
     tag: v0.1.0
     digest: sha256:683f5ad08fe608b4d49e03ac43324e2f30c0e2844613777d01ccf926778202e5
     condition: NVIDIA 노드 MIG 관측 Job, 재부팅 Job
   - image: nvidia-driver-ds
-    tag: v1
-    digest: sha256:cedd2ad6fd9ff100b81b17f7086960d2cf443ec0a340fc3ef56f82895684ac15
+    tag: v10
+    digest: ""  # 발행 뒤 갱신
     condition: NVIDIA 노드 드라이버 설치 Job
   - image: furiosa-driver-ds
-    tag: v4
-    digest: sha256:058ac3c559e66db88602dd9e1dacea0d01db1a77668f99a2763d84ba33c39a5e
+    tag: v5
+    digest: ""  # 발행 뒤 갱신
     condition: Furiosa Warboy·RNGD 노드 드라이버 설치 Job
   - image: tenstorrent-driver-ds
     tag: 2.8.0-v1
@@ -36,8 +37,8 @@ kcloud:  # global.registry 로 조립. 기본 ghcr.io/openkcloud
     digest: sha256:f9024eccf7e74f4d93859202251159b46b9965d2f5e53b84280d91c65fdf047a
     condition: Tenstorrent 노드
   - image: furiosa-exporter
-    tag: "0.1.3"
-    digest: sha256:5caa47e01cb76f86a77e9357789b03cd4cf32e95f06ff117f361cafa3540b76e
+    tag: "0.4.0"
+    digest: sha256:608db4de25f9dd02323b82544e4c5ce57ff4ac2d3d896e4047ad7e4a336ef4e7
     condition: RNGD 노드(furiosa.exporter.enabled)
 vendor:  # global.vendorRegistry 가 비면 아래 upstream 그대로
   - image: nvcr.io/nvidia/k8s-device-plugin

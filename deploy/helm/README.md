@@ -53,7 +53,7 @@ kcloud 가 공개 발행하는 차트는 GHCR 에 있다. `v*` 태그를 push �
 
 ```bash
 helm install kcloud-operator oci://ghcr.io/openkcloud/charts/kcloud-operator \
-  --version 0.6.3 -n kcloud --create-namespace
+  --version 0.6.4 -n kcloud --create-namespace
 ```
 
 GHCR 은 HTTPS 이므로 `--plain-http` 를 붙이지 않는다. 공개 패키지는 인증 없이 받을 수 있고,
@@ -167,7 +167,7 @@ Helm 은 설계상 `crds/` 디렉터리의 CRD 를 삭제하지 않습니다. `u
 | `image.pullPolicy` | `IfNotPresent` | |
 | `imagePullSecrets` | `[]` | 사설 레지스트리 인증 시 |
 | `deployClusterPolicy` | `true` | NPUClusterPolicy CR 자동 생성 |
-| `detector.repository` / `detector.tag` | `kcloud-node-manager` / `0.6.20` | 노드 디바이스 감지기(`global.registry` 로 조립). 0.6.20 은 Rebellions 드라이버 버전을 보고한다 |
+| `detector.repository` / `detector.tag` | `kcloud-node-manager` / `0.6.22` | 노드 디바이스 감지기(`global.registry` 로 조립). Rebellions 드라이버 버전을 보고하고(0.6.20 부터), `kcloud.ai/gpu.present` 와 함께 `kcloud.ai/accelerator.present` 를 붙인다(0.6.21 부터) |
 | `nvidia.enabled` / `nvidia.devicePluginImage` | `true` / `nvcr.io/nvidia/k8s-device-plugin:v0.17.1` | NVIDIA device-plugin |
 | `furiosa.enabled` / `furiosa.devicePluginImage` | `true` / `ghcr.io/furiosa-ai/k8s-device-plugin:0.10.1` | Warboy device-plugin |
 | `furiosa.rngd.enabled` | `true` | RNGD device-plugin |
