@@ -4,7 +4,7 @@
 //       Uncordoning / 미완료→requeue / 실패→Rollback), handleRollbackJob(재-Job / 이전버전 부재→Failed), daemonset
 //       무영향(isJobMode), 지난 사이클이 남긴 완료 Job 의 재사용 금지, install 컨테이너 종료 기록 선택(최근 기록·같은
 //       이름 Job 의 옛 파드 제외), 설치기 계약 종료 코드(3·4).
-// 생성일: 2026-07-16 | 수정일: 2026-12-02
+// 생성일: 2026-07-16 | 수정일: 2026-12-03
 // ============================================================
 
 package upgrade
@@ -229,8 +229,8 @@ func TestHandleIdleJob_NewDUSWithLoadedTarget_AdoptsWithoutCycle(t *testing.T) {
 	dus := makeNewDUS()
 	dip := makeAptJobDIP(verNew)
 	sm := newUpgradeSMWithRecorder(dus, dip, makeNDRWithDriver(true, verNew), makeCordonedNode(dus.Name, nil))
-	if _, _, err := sm.handleIdle(context.Background(), dus, dip); err != nil {
-		t.Fatalf("handleIdle: %v", err)
+	if _, _, err := sm.TransitionState(context.Background(), dus, dip); err != nil {
+		t.Fatalf("TransitionState: %v", err)
 	}
 	if dus.Status.State != v1alpha1.UpgradeStateIdle || dus.Status.CurrentVersion != verNew {
 		t.Errorf("state=%q current=%q, want Idle·%s", dus.Status.State, dus.Status.CurrentVersion, verNew)
@@ -354,8 +354,8 @@ func TestHandleIdleJob_SettleIdle_ReleasesOwnCordonOnly(t *testing.T) {
 				node.Spec.Unschedulable = tc.cordoned
 				dip := makeJobDIP(verNew, imgNew, path.autoUpgrade, true)
 				sm := newUpgradeSMWithRecorder(dus, dip, node, makeNDRWithDriver(true, path.current))
-				if _, _, err := sm.handleIdle(context.Background(), dus, dip); err != nil {
-					t.Fatalf("handleIdle: %v", err)
+				if _, _, err := sm.TransitionState(context.Background(), dus, dip); err != nil {
+					t.Fatalf("TransitionState: %v", err)
 				}
 				n := getNode(t, sm)
 				if n.Spec.Unschedulable != tc.wantUnschedulable {

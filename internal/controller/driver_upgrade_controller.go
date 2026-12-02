@@ -3,7 +3,7 @@
 // 상세: DriverUpgradeState CRD를 감시하고 UpgradeStateMachine을 호출하여
 //       노드별 드라이버 업그레이드 상태 전이를 수행합니다.
 //       ensureUpgradeStates()로 NodeDeviceReport 기반 DUS CR을 자동 생성합니다.
-// 생성일: 2026-04-13 | 수정일: 2026-12-01
+// 생성일: 2026-04-13 | 수정일: 2026-12-03
 // ============================================================
 
 package controller
@@ -82,7 +82,7 @@ func (r *DriverUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 	// Defer cleanup — Reconcile 함수가 panic 으로 중단되거나 ctx 가 cancel 된 직후라도
 	// 사이클 종료 상태(UpgradeCycleClosed)에서는 라벨이 남지 않도록 한다. 같은 노드의 다른 DUS 가
-	// 사이클 중이면 그 사이클의 라벨이라 남긴다(아래 otherCycleOnNode).
+	// 사이클 중이면 그 사이클의 라벨이라 남긴다(StateMachine.OtherCycleOnNode).
 	// reconcile ctx 와 분리된 background ctx 를 사용해야 ctx cancel 시에도 cleanup 이 실행됨.
 	defer func() {
 		// 패닉 자체는 그대로 전파하되, 라벨 cleanup 은 시도한다.
@@ -95,7 +95,7 @@ func (r *DriverUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			// 라벨은 노드 단위다. 같은 노드의 다른 DUS 가 사이클 중이면 그 사이클의 라벨이라 지우지 않는다 —
 			// 지우면 그 사이클의 health 복구 억제와 device-plugin 차단이 풀린다(혼재 노드). 목록을 못 읽어도
 			// 지우지 않는다. 남은 라벨은 sweep 이 노드의 모든 DUS 종료를 확인한 뒤 지운다.
-			if busy, err := r.otherCycleOnNode(cleanupCtx, &state); err != nil || busy {
+			if busy, err := r.StateMachine.OtherCycleOnNode(cleanupCtx, &state); err != nil || busy {
 				return
 			}
 			if err := r.StateMachine.EnsureUpgradingLabelRemoved(cleanupCtx, state.Spec.NodeName); err != nil {
@@ -154,21 +154,6 @@ func (r *DriverUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 	// Furiosa DUS가 watch event를 받지 못하는 경우를 위한 주기적 재체크 (30초)
 	return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
-}
-
-// otherCycleOnNode 는 같은 노드의 다른 DUS 가 사이클 중(UpgradeCycleClosed 가 아님)인지다. 자기 자신은
-// 캐시 사본이 이번 pass 의 전이보다 늦을 수 있어 이름으로 뺀다.
-func (r *DriverUpgradeReconciler) otherCycleOnNode(ctx context.Context, state *v1alpha1.DriverUpgradeState) (bool, error) {
-	var list v1alpha1.DriverUpgradeStateList
-	if err := r.List(ctx, &list); err != nil {
-		return false, err
-	}
-	for _, d := range list.Items {
-		if d.Name != state.Name && d.Spec.NodeName == state.Spec.NodeName && !v1alpha1.UpgradeCycleClosed(d.Status.State) {
-			return true, nil
-		}
-	}
-	return false, nil
 }
 
 // ensureUpgradeStates는 NodeDeviceReport 기반으로 DriverUpgradeState CR을 자동 생성합니다.

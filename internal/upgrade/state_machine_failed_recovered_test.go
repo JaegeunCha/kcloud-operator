@@ -3,7 +3,7 @@
 // 상세: current 와 desired 가 같고 드라이버도 로드돼 있어도 Failed 가 cordon 해제 말고는 아무것도 하지 않는 절대
 // 터미널이면 DUS 가 나갈 길 없이 남는다(라이브에서 사흘째 Failed 로 남은 사례). 할 일이 없는 상태에서 사람의
 // 손을 기다리는 것은 상태를 잘못 표현하는 것이다. Idle 로 나갈 때 이 DUS 가 건 cordon 만 풀고 남의 cordon 은 둔다.
-// 생성일: 2026-08-07 | 수정일: 2026-12-02
+// 생성일: 2026-08-07 | 수정일: 2026-12-03
 // ============================================================
 
 package upgrade
@@ -181,12 +181,14 @@ func TestFailedStateRecovered_LeavesForeignCordon(t *testing.T) {
 
 // ── 시험 6: 같은 노드의 다른 DUS 가 건 cordon 은 풀지 않는다 ──────────────────
 // 혼재 노드에서 다른 벤더 DUS 가 남긴 표식은 이 DUS 의 이름이 아니다. 표식이 있다는 사실만으로 풀면 다른 벤더 사이클의
-// cordon 을 푼다.
+// cordon 과 라벨을 푼다.
 func TestFailedStateRecovered_LeavesOtherDUSCordon(t *testing.T) {
 	dus := makeFailedDUSWithVersions(verNew, verNew)
 	dip := makeCordonTestDIP()
 	other := jNode + "-furiosa"
-	sm := newUpgradeSMWithRecorder(dus, dip, makeCordonedNode(other, nil), makeNDRWithDriver(true, verNew))
+	node := makeCordonedNode(other, nil)
+	node.Labels = map[string]string{driverUpgradingLabelKey: labelValueTrue}
+	sm := newUpgradeSMWithRecorder(dus, dip, node, makeNDRWithDriver(true, verNew))
 
 	if _, _, err := sm.TransitionState(context.Background(), dus, dip); err != nil {
 		t.Fatalf("TransitionState 실패: %v", err)
@@ -195,9 +197,9 @@ func TestFailedStateRecovered_LeavesOtherDUSCordon(t *testing.T) {
 		t.Fatalf("state=%q, want Idle", dus.Status.State)
 	}
 	n := getNode(t, sm)
-	if !n.Spec.Unschedulable || n.Annotations[cordonOwnerAnnotationKey] != other {
-		t.Errorf("Unschedulable=%v 표식=%q, want cordon·표식 %q 그대로", n.Spec.Unschedulable,
-			n.Annotations[cordonOwnerAnnotationKey], other)
+	if !n.Spec.Unschedulable || n.Annotations[cordonOwnerAnnotationKey] != other || n.Labels[driverUpgradingLabelKey] != labelValueTrue {
+		t.Errorf("Unschedulable=%v 표식=%q labels=%v, want cordon·표식 %q·라벨 그대로", n.Spec.Unschedulable,
+			n.Annotations[cordonOwnerAnnotationKey], n.Labels, other)
 	}
 }
 
