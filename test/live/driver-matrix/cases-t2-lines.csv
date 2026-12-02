@@ -1,0 +1,16 @@
+# cases-t2-lines.csv: T2 K8s 판별 사례 표(발행 차트·기본 설치기 이미지, 1.28 은 0.6.3-k8s1.28, 1.31·1.36 은 0.8.4) | 생성일: 2026-11-29
+id,tier,vendor,model,from,to,repo,flavor,installer,kernel,os,k8s,op,expect_now,expect_fixed
+nv-l128-01,T2,nvidia,a30,-,580.159.03,ubuntu,-,chart,5.15.0-179-generic,jammy,1.28,install,FAIL,PASS
+nv-l128-02,T2,nvidia,a30,-,580.178.04,ubuntu,-,chart,5.15.0-179-generic,jammy,1.28,unverified,UnverifiedVersion,UnverifiedVersion
+wb-l131-01,T2,furiosa,warboy,-,1.9.9-3,archive,-,chart,5.15.0-171-generic,jammy,1.31,install,PASS,PASS
+wb-l131-02,T2,furiosa,warboy,1.9.8-3,1.9.9-3,archive,-,chart,5.15.0-171-generic,jammy,1.31,upgrade,PASS,PASS
+wb-l131-03,T2,furiosa,warboy,1.9.9-3,1.9.9-3,archive,-,chart,5.15.0-171-generic,jammy,1.31,reboot,PASS,PASS
+wb-l131-04,T2,furiosa,warboy,-,1.9.9,archive,-,chart,5.15.0-171-generic,jammy,1.31,unverified,UnverifiedVersion,UnverifiedVersion
+nv-l136-01,T2,nvidia,a2,-,580.178.04,ubuntu,-,chart,6.8.0-149-generic,jammy,1.36,install,PASS,PASS
+nv-l136-02,T2,nvidia,a2,580.126.09,580.178.04,ubuntu,-,chart,6.8.0-149-generic,jammy,1.36,upgrade,PASS,PASS
+nv-l136-03,T2,nvidia,a2,580.178.04,580.178.04,ubuntu,-,chart,6.8.0-149-generic,jammy,1.36,reboot,PASS,PASS
+nv-l136-04,T2,nvidia,a2,-,570.195.03,ubuntu,-,chart,6.8.0-149-generic,jammy,1.36,unverified,UnverifiedVersion,UnverifiedVersion
+nv-l128-03,T2,nvidia,a30,580.178.04,580.178.04,ubuntu,-,chart,5.15.0-179-generic,jammy,1.28,reboot,PASS,PASS
+nv-l128-04,T2,nvidia,a30,580.178.04,615.71.09,ubuntu,-,chart,5.15.0-179-generic,jammy,1.28,switch,PASS,PASS
+nv-l136-05,T2,nvidia,a2,580.178.04,615.71.09,ubuntu,-,chart,6.8.0-149-generic,jammy,1.36,switch,PASS,PASS
+nv-l128-05,T2,nvidia,a30,580.178.04,580.159.03,ubuntu,-,chart,5.15.0-179-generic,jammy,1.28,downgrade,Failed,HostAhead

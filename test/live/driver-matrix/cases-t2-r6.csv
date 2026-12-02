@@ -1,0 +1,10 @@
+# cases-t2-r6.csv: T2 6차(설치기 5d56d4a: 설치 전 모의 설치 판정 보정 뒤 회귀, operator drvtest.6: resource.k8s.io/v1 이 없는 클러스터의 이중광고 감지 보정 뒤 회귀) 사례 표 | 생성일: 2026-11-29
+id,tier,vendor,model,from,to,repo,flavor,installer,kernel,os,k8s,op,expect_now,expect_fixed
+nv-t2r6-01,T2,nvidia,a30,-,535.309.01,ubuntu,proprietary,kcloud-drvtest/nvidia-driver-ds:5d56d4a-v10,5.15.0-179-generic,jammy,1.34,unavailable,Failed,Failed
+nv-t2r6-02,T2,nvidia,a30,580.126.09,580.178.04,ubuntu,proprietary,kcloud-drvtest/nvidia-driver-ds:5d56d4a-v10,5.15.0-179-generic,jammy,1.34,upgrade,PASS,PASS
+nv-t2r6-03,T2,nvidia,a30,580.178.04,595.112.13,cuda,proprietary,kcloud-drvtest/nvidia-driver-ds:5d56d4a-v10,5.15.0-179-generic,jammy,1.34,switch,PASS,PASS
+nv-t2r6-04,T2,nvidia,a30,-,535.309.01,cuda,proprietary,kcloud-drvtest/nvidia-driver-ds:5d56d4a-v10,5.15.0-179-generic,jammy,1.34,install,PASS,PASS
+nv-t2r6-11,T2,nvidia,a2,-,570.211.01,ubuntu,proprietary,kcloud-drvtest/nvidia-driver-ds:5d56d4a-v10,6.8.0-149-generic,jammy,1.36,unavailable,Failed,Failed
+nv-t2r6-12,T2,nvidia,a2,580.178.04,615.71.09,ubuntu,open,kcloud-drvtest/nvidia-driver-ds:5d56d4a-v10,6.8.0-149-generic,jammy,1.36,switch,PASS,PASS
+wb-t2r6-01,T2,furiosa,warboy,-,1.9.11,archive,-,kcloud-drvtest/furiosa-driver-ds:5d56d4a-v5,5.15.0-171-generic,jammy,1.31,unavailable,Failed,Failed
+wb-t2r6-02,T2,furiosa,warboy,1.9.8-3,1.9.9-3,archive,-,kcloud-drvtest/furiosa-driver-ds:5d56d4a-v5,5.15.0-171-generic,jammy,1.31,upgrade,PASS,PASS

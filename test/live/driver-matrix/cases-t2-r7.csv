@@ -1,0 +1,15 @@
+# ============================================================
+# cases-t2-r7.csv: operator 시험 7차 - 빌드되지 않는 버전을 정책에 지정한 사례와 재확인 사례 재실행
+# 상세: nv-t2r7-01·11 첫 설치에서 빌드 실패, nv-t2r7-12 갱신에서 빌드 실패(이전 버전 있음),
+#       wb-t2r7-01 커널 갱신 뒤 새 커널에서 빌드 실패. nv-t2r7-03(hold 충돌)·wb-t2r7-11~13 은 이전 기록의 재실행.
+# 생성일: 2026-11-30
+# ============================================================
+id,tier,vendor,model,from,to,repo,flavor,installer,kernel,os,k8s,op,expect_now,expect_fixed
+nv-t2r7-03,T2,nvidia,a30,-,580.178.04,ubuntu,proprietary,kcloud-drvtest/nvidia-driver-ds:5d56d4a-v10,5.15.0-179-generic,jammy,1.34,hold,Failed,Failed
+nv-t2r7-01,T2,nvidia,a30,-,535.154.05,cuda,proprietary,kcloud-drvtest/nvidia-driver-ds:5d56d4a-v10,5.15.0-179-generic,jammy,1.34,rollback,Failed,Failed
+nv-t2r7-11,T2,nvidia,a2,-,590.44.01,cuda,open,kcloud-drvtest/nvidia-driver-ds:5d56d4a-v10,6.8.0-149-generic,jammy,1.36,rollback,Failed,Failed
+nv-t2r7-12,T2,nvidia,a2,580.178.04,590.44.01,cuda,open,kcloud-drvtest/nvidia-driver-ds:5d56d4a-v10,6.8.0-149-generic,jammy,1.36,rollback,rolledBack,rolledBack
+wb-t2r7-11,T2,furiosa,warboy,-,1.9.9-3,archive,-,kcloud-drvtest/furiosa-driver-ds:5d56d4a-v5,5.15.0-171-generic,jammy,1.31,install,PASS,PASS
+wb-t2r7-12,T2,furiosa,warboy,1.9.8-3,1.9.9-3,archive,-,kcloud-drvtest/furiosa-driver-ds:5d56d4a-v5,5.15.0-171-generic,jammy,1.31,upgrade,PASS,PASS
+wb-t2r7-13,T2,furiosa,warboy,-,1.9.9-3,archive,-,kcloud-drvtest/furiosa-driver-ds:5d56d4a-v5,5.15.0-171-generic,jammy,1.31,pullfail,Failed,Failed
+wb-t2r7-01,T2,furiosa,warboy,1.9.9-3,1.9.9-3,archive,k2=5.15.0-179-generic,kcloud-drvtest/furiosa-driver-ds:5d56d4a-v5,5.15.0-171-generic,jammy,1.31,kernel-update,Failed,Failed

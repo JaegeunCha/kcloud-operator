@@ -1,0 +1,8 @@
+# cases-t2-r4.csv: T2 4차(operator drvtest.4: 설치 전 점검 이미지 받기 실패의 cordon 전 실패·재부팅 한도 초과 경고 판정) 사례 표 | 생성일: 2026-11-29
+id,tier,vendor,model,from,to,repo,flavor,installer,kernel,os,k8s,op,expect_now,expect_fixed
+nv-t2r4-01,T2,nvidia,a30,-,580.178.04,ubuntu,proprietary,kcloud-drvtest/nvidia-driver-ds:e9706ca-v10,5.15.0-179-generic,jammy,1.34,pullfail,Failed,Failed
+nv-t2r4-02,T2,nvidia,a30,580.126.09,580.178.04,ubuntu,proprietary,kcloud-drvtest/nvidia-driver-ds:e9706ca-v10,5.15.0-179-generic,jammy,1.34,upgrade,PASS,PASS
+nv-t2r4-11,T2,nvidia,a2,580.178.04,615.71.09,ubuntu,open,kcloud-drvtest/nvidia-driver-ds:e9706ca-v10,6.8.0-149-generic,jammy,1.36,pullfail,Failed,Failed
+nv-t2r4-12,T2,nvidia,a2,580.126.09,580.178.04,ubuntu,proprietary,kcloud-drvtest/nvidia-driver-ds:e9706ca-v10,6.8.0-149-generic,jammy,1.36,upgrade,PASS,PASS
+wb-t2r4-01,T2,furiosa,warboy,-,1.9.9-3,archive,-,kcloud-drvtest/furiosa-driver-ds:e9706ca-v5,5.15.0-171-generic,jammy,1.31,pullfail,Failed,Failed
+wb-t2r4-02,T2,furiosa,warboy,1.9.8-3,1.9.9-3,archive,-,kcloud-drvtest/furiosa-driver-ds:e9706ca-v5,5.15.0-171-generic,jammy,1.31,upgrade,PASS,PASS

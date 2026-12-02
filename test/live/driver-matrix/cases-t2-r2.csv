@@ -1,0 +1,24 @@
+# cases-t2-r2.csv: T2 2차(operator 수정판·설치기 수정판, K8s 1.34, passthrough VM) 사례 표. expect_now 는 수정판 기준 | 생성일: 2026-11-29
+id,tier,vendor,model,from,to,repo,flavor,installer,kernel,os,k8s,op,expect_now,expect_fixed
+nv-t2r2-01,T2,nvidia,a30,-,580.178.04,ubuntu,proprietary,kcloud-drvtest/nvidia-driver-ds:e9706ca-v10,5.15.0-179-generic,jammy,1.34,install,PASS,PASS
+nv-t2r2-02,T2,nvidia,a30,580.178.04,580.178.04,ubuntu,proprietary,kcloud-drvtest/nvidia-driver-ds:e9706ca-v10,5.15.0-179-generic,jammy,1.34,reboot,PASS,PASS
+nv-t2r2-03,T2,nvidia,a30,580.178.04,580.178.04,ubuntu,k2=5.15.0-204-generic,kcloud-drvtest/nvidia-driver-ds:e9706ca-v10,5.15.0-179-generic,jammy,1.34,kernel-update,PASS,PASS
+nv-t2r2-04,T2,nvidia,a30,-,570.195.03,ubuntu,proprietary,kcloud-drvtest/nvidia-driver-ds:e9706ca-v10,5.15.0-179-generic,jammy,1.34,unverified,UnverifiedVersion,UnverifiedVersion
+nv-t2r2-05,T2,nvidia,a30,-,590.48.01,cuda,proprietary,kcloud-drvtest/nvidia-driver-ds:e9706ca-v10,5.15.0-179-generic,jammy,1.34,install,PASS,PASS
+nv-t2r2-06,T2,nvidia,a30,580.178.04,595.112.13,cuda,proprietary,kcloud-drvtest/nvidia-driver-ds:e9706ca-v10,5.15.0-179-generic,jammy,1.34,switch,PASS,PASS
+nv-t2r2-07,T2,nvidia,a30,580.178.04,580.126.09,ubuntu,proprietary,kcloud-drvtest/nvidia-driver-ds:e9706ca-v10,5.15.0-179-generic,jammy,1.34,downgrade,HostAhead,HostAhead
+nv-t2r2-08,T2,nvidia,a30,580.178.04,580.126.09,ubuntu,proprietary,kcloud-drvtest/nvidia-driver-ds:e9706ca-v10,5.15.0-179-generic,jammy,1.34,downgrade-allowed,PASS,PASS
+nv-t2r2-09,T2,nvidia,a30,-,580.178.04,ubuntu,proprietary,kcloud-drvtest/nvidia-driver-ds:e9706ca-v10,5.15.0-179-generic,jammy,1.34,kernel-deny,KernelNotAllowed,KernelNotAllowed
+nv-t2r2-10,T2,nvidia,a30,-,580.178.04,ubuntu,proprietary,kcloud-drvtest/nvidia-driver-ds:e9706ca-v10,5.15.0-179-generic,jammy,1.34,hold,Failed,Failed
+nv-t2r2-11,T2,nvidia,a30,580.178.04,580.999.99,ubuntu,proprietary,kcloud-drvtest/nvidia-driver-ds:e9706ca-v10,5.15.0-179-generic,jammy,1.34,rollback,rolledBack,rolledBack
+nv-t2r2-21,T2,nvidia,a2,-,580.178.04,ubuntu,proprietary,kcloud-drvtest/nvidia-driver-ds:e9706ca-v10,6.8.0-149-generic,jammy,1.34,install,PASS,PASS
+nv-t2r2-22,T2,nvidia,a2,-,615.71.09,ubuntu,open,kcloud-drvtest/nvidia-driver-ds:e9706ca-v10,6.8.0-149-generic,jammy,1.34,install,PASS,PASS
+nv-t2r2-23,T2,nvidia,a2,580.178.04,615.71.09,ubuntu,open,kcloud-drvtest/nvidia-driver-ds:e9706ca-v10,6.8.0-149-generic,jammy,1.34,switch,PASS,PASS
+nv-t2r2-24,T2,nvidia,a2,-,615.71.09,cuda,open,kcloud-drvtest/nvidia-driver-ds:e9706ca-v10,6.8.0-149-generic,jammy,1.34,install,PASS,PASS
+wb-t2r2-01,T2,furiosa,warboy,-,1.9.9-3,archive,-,kcloud-drvtest/furiosa-driver-ds:e9706ca-v5,5.15.0-171-generic,jammy,1.34,install,PASS,PASS
+wb-t2r2-02,T2,furiosa,warboy,-,1.9.9-3,archive,-,kcloud-drvtest/furiosa-driver-ds:e9706ca-v5,5.15.0-171-generic,jammy,1.34,nosecret,Idle,Idle
+wb-t2r2-03,T2,furiosa,warboy,1.9.8-3,1.9.9-3,archive,-,kcloud-drvtest/furiosa-driver-ds:e9706ca-v5,5.15.0-171-generic,jammy,1.34,upgrade,PASS,PASS
+wb-t2r2-04,T2,furiosa,warboy,1.9.9-3,1.9.8-3,archive,-,kcloud-drvtest/furiosa-driver-ds:e9706ca-v5,5.15.0-171-generic,jammy,1.34,downgrade,HostAhead,HostAhead
+wb-t2r2-05,T2,furiosa,warboy,-,1.9.11,gar,-,kcloud-drvtest/furiosa-driver-ds:e9706ca-v5,5.15.0-171-generic,jammy,1.34,install,PASS,PASS
+wb-t2r2-06,T2,furiosa,warboy,-,1.9.9,archive,-,kcloud-drvtest/furiosa-driver-ds:e9706ca-v5,5.15.0-171-generic,jammy,1.34,unverified,UnverifiedVersion,UnverifiedVersion
+wb-t2r2-07,T2,furiosa,warboy,-,1.9.9-3,gar,-,kcloud-drvtest/furiosa-driver-ds:e9706ca-v5,5.15.0-171-generic,jammy,1.34,install,PASS,PASS

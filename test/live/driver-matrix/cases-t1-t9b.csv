@@ -1,0 +1,8 @@
+# ============================================================
+# cases-t1-t9b.csv: 시험 9 의 Ubuntu 26.04 빌드 실패 표본을 수정된 설치기(1c1fca3-v7)로 다시 실행하는 사례표
+# 상세: dkms 3.2.2 로그 첫 줄 형식을 인식해 종료 코드 5 로 끝나는지 확인한다. 열 구성은 cases-t1-t9.csv 와 같다.
+# 생성일: 2026-12-01 | 수정일: 2026-12-01
+# ============================================================
+t9b-rgc-001,T1,furiosa,rngd,-,2024.1.0-3,gar@jammy,-,1c1fca3-v7,7.0.0-44-generic,resolute,-,install,-,PASS
+t9b-rgc-005,T1,furiosa,rngd,-,2025.1.0-3,gar@jammy,-,1c1fca3-v7,7.0.0-44-generic,resolute,-,install,-,PASS
+t9b-wb-016,T1,furiosa,warboy,-,1.9.11,gar@jammy,-,1c1fca3-v7,7.0.0-44-generic,resolute,-,install,-,PASS

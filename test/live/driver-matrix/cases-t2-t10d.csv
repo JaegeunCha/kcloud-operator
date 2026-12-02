@@ -1,0 +1,8 @@
+# ============================================================
+# cases-t2-t10d.csv: 시험 10 재실행 사례 표(dkms 새 로그 형식을 받는 설치기 f335bd0-v13)(모듈 빌드 실패를 종료 코드 5 로 알리는 설치기 + 빌드 실패가 확인된 버전·커널 조합을 변경 전에 거부하는 operator)
+# 상세: 01·11 은 빌드 실패 뒤 재시도 없이 Failed 로 끝나는지, 02·12 는 같은 조합을 새 노드에서 변경 전에 거부하는지,
+#       03 은 정책에 선언한 조합을 거부하는지, 04 는 선언을 지운 뒤 설치되는지 확인한다. 선언·기록 정리는 run-t10.sh 가 한다.
+# 생성일: 2026-12-01 | 수정일: 2026-12-01
+# ============================================================
+id,tier,vendor,model,from,to,repo,flavor,installer,kernel,os,k8s,op,expect_now,expect_fixed
+nv-t2r7-12,T2,nvidia,a2,580.178.04,590.44.01,cuda,open,kcloud-drvtest/nvidia-driver-ds:f335bd0-v13,6.8.0-149-generic,jammy,1.36,rollback,rolledBack,rolledBack

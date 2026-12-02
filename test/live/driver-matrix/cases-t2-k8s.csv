@@ -1,0 +1,11 @@
+# cases-t2-k8s.csv: 시험 12 사례 표(K8s 1.32·1.33 클러스터에서 Warboy·NVIDIA 설치와 업그레이드, operator 시험)
+# 생성일: 2026-12-01 | 수정일: 2026-12-01
+id,tier,vendor,model,from,to,repo,flavor,installer,kernel,os,k8s,op,expect_now,expect_fixed
+k132-wb-01,T2,furiosa,warboy,-,1.9.9-3,archive,-,kcloud-drvtest/furiosa-driver-ds:5d56d4a-v5,5.15.0-171-generic,jammy,1.32,install,PASS,PASS
+k132-wb-02,T2,furiosa,warboy,1.9.8-3,1.9.9-3,archive,-,kcloud-drvtest/furiosa-driver-ds:5d56d4a-v5,5.15.0-171-generic,jammy,1.32,upgrade,PASS,PASS
+k132-nv-01,T2,nvidia,a2,-,580.178.04,ubuntu,proprietary,kcloud-drvtest/nvidia-driver-ds:5d56d4a-v10,6.8.0-149-generic,jammy,1.32,install,PASS,PASS
+k132-nv-02,T2,nvidia,a2,580.126.09,580.178.04,ubuntu,proprietary,kcloud-drvtest/nvidia-driver-ds:5d56d4a-v10,6.8.0-149-generic,jammy,1.32,upgrade,PASS,PASS
+k133-wb-01,T2,furiosa,warboy,-,1.9.9-3,archive,-,kcloud-drvtest/furiosa-driver-ds:5d56d4a-v5,5.15.0-171-generic,jammy,1.33,install,PASS,PASS
+k133-wb-02,T2,furiosa,warboy,1.9.8-3,1.9.9-3,archive,-,kcloud-drvtest/furiosa-driver-ds:5d56d4a-v5,5.15.0-171-generic,jammy,1.33,upgrade,PASS,PASS
+k133-nv-01,T2,nvidia,a2,-,580.178.04,ubuntu,proprietary,kcloud-drvtest/nvidia-driver-ds:5d56d4a-v10,6.8.0-149-generic,jammy,1.33,install,PASS,PASS
+k133-nv-02,T2,nvidia,a2,580.126.09,580.178.04,ubuntu,proprietary,kcloud-drvtest/nvidia-driver-ds:5d56d4a-v10,6.8.0-149-generic,jammy,1.33,upgrade,PASS,PASS

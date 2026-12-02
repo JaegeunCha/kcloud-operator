@@ -1,0 +1,11 @@
+# ============================================================
+# cases-t1-t8.csv: 시험 8 사례 표(Ubuntu 26.04 에서 furiosa-libsmi 없이 RNGD 드라이버 설치, 설치기 단독 시험)
+# 상세: furiosa-libsmi 를 받지 못해 apt 단계에서 실패했던 사례를 개발 브랜치 설치기로 다시 실행한다.
+# 생성일: 2026-12-01 | 수정일: 2026-12-01
+# ============================================================
+id,tier,vendor,model,from,to,repo,flavor,installer,kernel,os,k8s,op,expect_now,expect_fixed
+t8-rg-001,T1,furiosa,rngd,-,2026.4.1,gar,-,ae9d1cf-v6,7.0.0-44-generic,resolute,-,install,-,PASS
+t8-rg-002,T1,furiosa,rngd,-,2026.3.0,gar,-,ae9d1cf-v6,7.0.0-44-generic,resolute,-,install,-,PASS
+t8-rg-003,T1,furiosa,rngd,-,2026.3.1,gar,-,ae9d1cf-v6,7.0.0-44-generic,resolute,-,install,-,PASS
+t8-rg-004,T1,furiosa,rngd,-,2026.4.0,gar,-,ae9d1cf-v6,7.0.0-44-generic,resolute,-,install,-,PASS
+t8-rg-005,T1,furiosa,rngd,-,2026.4.1,gar,-,ae9d1cf-v6,7.0.0-44-generic,resolute,-,install,-,PASS

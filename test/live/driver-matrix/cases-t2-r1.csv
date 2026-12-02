@@ -1,0 +1,22 @@
+# cases-t2-r1.csv: T2 1차(operator 0.8.4·설치기 v9/v4, K8s 1.34, passthrough VM) 사례 표 | 생성일: 2026-11-29
+id,tier,vendor,model,from,to,repo,flavor,installer,kernel,os,k8s,op,expect_now,expect_fixed
+nv-t2-01,T2,nvidia,a30,-,580.178.04,ubuntu,proprietary,v9,5.15.0-179-generic,jammy,1.34,install,PASS,PASS
+nv-t2-02,T2,nvidia,a30,580.178.04,580.178.04,ubuntu,proprietary,v9,5.15.0-179-generic,jammy,1.34,reboot,PASS,PASS
+nv-t2-03,T2,nvidia,a30,580.178.04,580.178.04,ubuntu,k2=5.15.0-204-generic,v9,5.15.0-179-generic,jammy,1.34,kernel-update,PASS,PASS
+nv-t2-04,T2,nvidia,a30,-,570.195.03,ubuntu,proprietary,v9,5.15.0-179-generic,jammy,1.34,unverified,UnverifiedVersion,UnverifiedVersion
+nv-t2-05,T2,nvidia,a30,-,590.48.01,ubuntu-transitional,proprietary,v9,5.15.0-179-generic,jammy,1.34,install,Failed,PASS
+nv-t2-06,T2,nvidia,a30,580.178.04,595.112.13,cuda,proprietary,v9,5.15.0-179-generic,jammy,1.34,switch,rolledBack,PASS
+nv-t2-07,T2,nvidia,a30,580.178.04,580.126.09,ppa,proprietary,v9,5.15.0-179-generic,jammy,1.34,downgrade,HostAhead,HostAhead
+nv-t2-08,T2,nvidia,a30,580.178.04,580.126.09,ppa,proprietary,v9,5.15.0-179-generic,jammy,1.34,downgrade-allowed,PASS,PASS
+nv-t2-09,T2,nvidia,a30,-,580.178.04,ubuntu,proprietary,v9,5.15.0-179-generic,jammy,1.34,kernel-deny,Failed,KernelNotAllowed
+nv-t2-10,T2,nvidia,a30,-,580.178.04,ubuntu,proprietary,v9,5.15.0-179-generic,jammy,1.34,hold,Failed,Failed
+nv-t2-11,T2,nvidia,a30,580.178.04,580.999.99,ubuntu,proprietary,v9,5.15.0-179-generic,jammy,1.34,rollback,rolledBack,rolledBack
+nv-t2-21,T2,nvidia,a2,-,580.178.04,ubuntu,proprietary,v9,6.8.0-149-generic,jammy,1.34,install,PASS,PASS
+nv-t2-22,T2,nvidia,a2,-,615.71.09,ubuntu,open,v9,6.8.0-149-generic,jammy,1.34,install,Failed,PASS
+nv-t2-23,T2,nvidia,a2,580.178.04,615.71.09,ubuntu,open,v9,6.8.0-149-generic,jammy,1.34,switch,Failed,PASS
+wb-t2-01,T2,furiosa,warboy,-,1.9.9-3,archive,-,v4,5.15.0-171-generic,jammy,1.34,install,PASS,PASS
+wb-t2-02,T2,furiosa,warboy,-,1.9.9-3,archive,-,v4,5.15.0-171-generic,jammy,1.34,nosecret,Idle,Idle
+wb-t2-03,T2,furiosa,warboy,1.9.8-3,1.9.9-3,archive,-,v4,5.15.0-171-generic,jammy,1.34,upgrade,PASS,PASS
+wb-t2-04,T2,furiosa,warboy,1.9.9-3,1.9.8-3,archive,-,v4,5.15.0-171-generic,jammy,1.34,downgrade,HostAhead,HostAhead
+wb-t2-05,T2,furiosa,warboy,-,1.9.11,gar,-,v4,5.15.0-171-generic,jammy,1.34,install,Failed,PASS
+wb-t2-06,T2,furiosa,warboy,-,1.9.9,archive,-,v4,5.15.0-171-generic,jammy,1.34,unverified,UnverifiedVersion,UnverifiedVersion
