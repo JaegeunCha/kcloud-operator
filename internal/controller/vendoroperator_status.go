@@ -4,7 +4,7 @@
 //
 //	CR 을 읽어 Ready 를 보고만 한다(개입 없음) — present 면 managed 여부와 무관하게 호출한다.
 //
-// 생성일: 2026-10-09 | 수정일: 2026-10-11
+// 생성일: 2026-10-09 | 수정일: 2026-12-02
 // ============================================================
 package controller
 
@@ -60,7 +60,7 @@ func vendorOperatorCRKind(vendor string) (string, bool) {
 }
 
 // listKindFor 는 벤더의 ClusterPolicy 류 CR 의 List Kind(예: nvidia→ClusterPolicyList,
-// rebellions→RblnClusterPolicyList)를 돌려준다.
+// rebellions→RBLNClusterPolicyList)를 돌려준다.
 func listKindFor(vendor string) string {
 	kind, ok := vendorOperatorCRKind(vendor)
 	if !ok {

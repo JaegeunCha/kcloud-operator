@@ -4,7 +4,7 @@
 //
 //	권고한다(자동 전환 없음). 감지 결과 Present·Absent·Unknown 세 값으로 배포 모드가 갈린다.
 //
-// 생성일: 2026-09-20 | 수정일: 2026-10-11
+// 생성일: 2026-09-20 | 수정일: 2026-12-02
 // ============================================================
 package controller
 
@@ -73,10 +73,10 @@ var vendorOperatorSignatures = map[string]vendorOperatorSignature{
 		absentMessage:   "NVIDIA GPU Operator 미감지 또는 nvidia 가 kcloud 미배포(delegated/external)",
 	},
 	"rebellions": {
-		groupKinds:      []schema.GroupKind{{Group: "rebellions.ai", Kind: "RblnClusterPolicy"}},
+		groupKinds:      []schema.GroupKind{{Group: "rebellions.ai", Kind: "RBLNClusterPolicy"}},
 		conditionType:   "RebellionsOperatorDetected",
 		detectedReason:  "RebellionsNPUOperator",
-		detectedMessage: "Rebellions NPU Operator 가 설치돼 있음(rebellions.ai/RblnClusterPolicy) — rebellions.managementMode=delegated 를 권장(중복 배포 차단·operator 설치 지속 확인), 노드만 관측하려면 external",
+		detectedMessage: "Rebellions NPU Operator 가 설치돼 있음(rebellions.ai/RBLNClusterPolicy) — rebellions.managementMode=delegated 를 권장(중복 배포 차단·operator 설치 지속 확인), 노드만 관측하려면 external",
 		absentMessage:   "Rebellions NPU Operator 미감지 또는 rebellions 가 kcloud 미배포(delegated/external)",
 	},
 	"tenstorrent": {

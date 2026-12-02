@@ -4,7 +4,7 @@
 //
 //	managed 벤더별 조건·경고 전이 검증(nvidia 는 envtest 로도 재확인)
 //
-// 생성일: 2026-09-20 | 수정일: 2026-10-11
+// 생성일: 2026-09-20 | 수정일: 2026-12-02
 // ============================================================
 package controller
 
@@ -24,6 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/restmapper"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -185,7 +186,7 @@ func TestVendorOperatorPresent(t *testing.T) {
 		vendor string
 		gk     schema.GroupKind
 	}{
-		{"rebellions RblnClusterPolicy", "rebellions", schema.GroupKind{Group: "rebellions.ai", Kind: "RblnClusterPolicy"}},
+		{"rebellions RBLNClusterPolicy", "rebellions", schema.GroupKind{Group: "rebellions.ai", Kind: "RBLNClusterPolicy"}},
 		{"tenstorrent TenstorrentDriverPolicy", "tenstorrent", schema.GroupKind{Group: "driver.tenstorrent.com", Kind: "TenstorrentDriverPolicy"}},
 		{"tenstorrent TenstorrentFirmwarePolicy", "tenstorrent", schema.GroupKind{Group: "firmware.tenstorrent.com", Kind: "TenstorrentFirmwarePolicy"}},
 	}
@@ -207,6 +208,30 @@ func TestVendorOperatorPresent(t *testing.T) {
 
 	if vendorOperatorPresent(nil, "rebellions") || vendorOperatorPresent(nil, "tenstorrent") {
 		t.Error("nil mapper 는 present=false 여야 한다")
+	}
+}
+
+// TestRebellionsDetectedFromVendorCRD 는 벤더 CRD(rbln-npu-operator 의 rebellions.ai_rblnclusterpolicies.yaml:
+// kind RBLNClusterPolicy, v1beta1, plural rblnclusterpolicies)를 discovery 결과로 만든 mapper 에서 감지가
+// Present 인지 본다. discovery mapper 는 Kind 원문과 소문자 Kind 만 등록하므로 철자가 한 글자라도 다르면
+// (예: RblnClusterPolicy) NoMatch → Absent 가 된다. 위 시험은 시그니처와 시험 리터럴이 같이 틀리면 통과하고, 이 시험은
+// discovery mapper 의 대소문자 규칙과 CRD 의 버전·listKind 를 재현한다(두 시험 모두 CRD 파일이 아니라 리터럴을 쓴다).
+func TestRebellionsDetectedFromVendorCRD(t *testing.T) {
+	m := restmapper.NewDiscoveryRESTMapper([]*restmapper.APIGroupResources{{
+		Group: metav1.APIGroup{
+			Name:             "rebellions.ai",
+			Versions:         []metav1.GroupVersionForDiscovery{{GroupVersion: "rebellions.ai/v1beta1", Version: "v1beta1"}},
+			PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "rebellions.ai/v1beta1", Version: "v1beta1"},
+		},
+		VersionedResources: map[string][]metav1.APIResource{"v1beta1": {{
+			Name: "rblnclusterpolicies", SingularName: "rblnclusterpolicy", Kind: "RBLNClusterPolicy",
+		}}},
+	}})
+	if _, presence, err := vendorOperatorMapping(m, "rebellions"); err != nil || presence != PresencePresent {
+		t.Fatalf("벤더 CRD 가 서빙되면 Present 여야 한다: presence=%v err=%v", presence, err)
+	}
+	if got := listKindFor("rebellions"); got != "RBLNClusterPolicyList" {
+		t.Errorf("listKind = %q, want CRD 의 RBLNClusterPolicyList", got)
 	}
 }
 
