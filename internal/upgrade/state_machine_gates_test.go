@@ -3,13 +3,15 @@
 //   - IdleCooldown: Idle 진입 직후 재트리거 연기(IdleCooldownDeferred, 상태 불변).
 //   - Kernel allowlist: Idle 에서 사이클 전에 KernelNotAllowed 로 멈춤, 종점 탈출, PreFlight 안전망.
 //   - Passthrough: vfio-pci 예약 장치는 사이클 전에 PassthroughReserved 로 멈춤, 종점 탈출, PreFlight 안전망.
+//   - 차트 Warboy 기본 허용 커널.
 //
-// 생성일: 2026-07-21 | 수정일: 2026-12-01
+// 생성일: 2026-07-21 | 수정일: 2026-12-02
 package upgrade
 
 import (
 	"context"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -21,6 +23,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/yaml"
 
 	v1alpha1 "kcloud-operator/api/v1alpha1"
 	"kcloud-operator/internal/driverjob"
@@ -393,6 +396,34 @@ func TestHandlePreFlight_KernelInAllowlist_Cordoning(t *testing.T) {
 	}
 	if dus.Status.State != v1alpha1.UpgradeStateCordoning {
 		t.Errorf("state=%q, want Cordoning (커널 일치 통과)", dus.Status.State)
+	}
+}
+
+// 차트 기본 Warboy 허용 목록은 드라이버 설치를 확인한 커널만 받는다. 항목은 uname -r 전체와 비교되므로
+// 접미사까지 맞아야 한다 — "5.15.0-171" 로 적으면 확인한 커널도 KernelNotAllowed 로 멈춘다.
+func TestChartWarboyKernelAllowlist(t *testing.T) {
+	raw, err := os.ReadFile("../../deploy/helm/values.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v struct {
+		DriverInstallPolicies struct {
+			Furiosa struct {
+				KernelAllowlist []string `json:"kernelAllowlist"`
+			} `json:"furiosa"`
+		} `json:"driverInstallPolicies"`
+	}
+	if err := yaml.Unmarshal(raw, &v); err != nil {
+		t.Fatalf("values.yaml 파싱 실패: %v", err)
+	}
+	allow := v.DriverInstallPolicies.Furiosa.KernelAllowlist
+	for kernel, want := range map[string]bool{
+		"5.15.0-171-generic": true, "6.8.0-106-generic": true, "6.8.0-149-generic": true,
+		"5.15.0-179-generic": false, "5.15.0-198-generic": false, "5.15.0-204-generic": false,
+	} {
+		if got := matchesKernelAllowlist(kernel, allow); got != want {
+			t.Errorf("Warboy 기본 허용 목록 %v 에서 %s 허용=%v, want %v", allow, kernel, got, want)
+		}
 	}
 }
 

@@ -180,6 +180,7 @@ Helm 은 설계상 `crds/` 디렉터리의 CRD 를 삭제하지 않습니다. `u
 | `driverInstallPolicies.<vendor>.driver.mode` | `daemonset` | (job 모드는 legacy) |
 | `driverInstallPolicies.<vendor>.upgradePolicy.autoUpgrade` | `true` | 버전 불일치 시 자동 업그레이드 |
 | `driverInstallPolicies.<vendor>.verifiedVersions` | 벤더별 | 검증된 버전 허용 목록(비면 검증 skip) |
+| `driverInstallPolicies.<vendor>.kernelAllowlist` | `furiosa`: `5.15.0-171-generic`·`6.8.*` / `rngd`: `6.3.*`·`6.5.*`·`6.8.*` / `nvidia`·`tenstorrent`: `5.15.*`·`6.8.*` | 노드 커널(`uname -r` 전체)과 비교하는 glob(`*` 만 와일드카드). 설치·업그레이드 사이클을 열 때 확인하며, 목록 밖 커널 노드는 설치 Job·cordon 없이 `KernelNotAllowed` 로 멈추고 노드는 바꾸지 않는다. 이미 설치돼 목표 버전이 로드된 노드는 목록이 좁아져도 Idle 그대로이고, 모듈 언로드·커널 갱신·목표 버전 변경으로 재설치가 필요해질 때 `KernelNotAllowed` 가 된다. 그 커널을 계속 쓰려면 목록에 추가한다(다음 판정에서 Idle 로 돌아가 필요한 재설치·업그레이드를 진행한다). 차트 업그레이드로 Warboy 기본값이 바뀌면 5.15.0-171-generic 이외의 5.15 커널에서 동작하던 Warboy 노드가 이 경우에 해당한다. `helm upgrade --reuse-values` 에는 새 기본값이 들어가지 않는다. Warboy 5.15 계열은 드라이버 설치를 확인한 5.15.0-171-generic 만 넣었고, 6.8 은 계열 전체를 허용한다(설치 시험은 6.8.0-106·149). 커널 6.8 노드에서는 `driver.version` 이 1.9.9-3 이상이어야 한다(1.9.8-3 이하는 모듈 빌드 실패). 검증 목록의 1.7.8 은 설치 시험을 하지 않았다 |
 | `crdUpgrade.enabled` | `true` | upgrade 시 CRD 자동 적용 Job |
 | `crdUpgrade.kubectlUpstream` / `kubectlRepository` / `kubectlTag` | `docker.io` / `bitnamilegacy/kubectl` / `1.28` | pre-upgrade cleanup Job 의 kubectl 이미지(`global.vendorRegistry` 로 조립) |
 | `crdUpgrade.kubectlImage` | `""` | 지정하면 위 조립을 무시하고 전체 경로 그대로 사용 |

@@ -1,5 +1,5 @@
 # values.yaml: NPU Operator 기본 설정값
-# 생성일: 2026-03-25 | 수정일: 2026-12-01
+# 생성일: 2026-03-25 | 수정일: 2026-12-02
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 레지스트리는 두 종류로 나뉜다. 어느 이미지가 어느 쪽에 속하는지는
@@ -330,10 +330,16 @@ driverInstallPolicies:
     vendor: furiosa
     model: warboy
     rebootStrategy: IfNeeded
-    kernelAllowlist: ["5.15.*", "6.8.*"]
+    # kernelAllowlist: 노드 uname -r 전체와 비교하는 glob 이다(* 만 와일드카드, 앞뒤 고정). 커널 하나만
+    #   허용할 때도 접미사까지 적는다("5.15.0-171" 은 "5.15.0-171-generic" 과 맞지 않음).
+    #   5.15 계열은 Warboy 드라이버 설치를 확인한 5.15.0-171-generic 만 둔다. 5.15.0-179·198·204 에서는
+    #   시험한 10개 버전 모두 모듈 빌드 실패. 6.8 계열(6.8.0-106·149)은 1.9.9-3·1.9.10·1.9.11 만 빌드되고
+    #   1.9.8-3 이하는 빌드 실패라, 커널 6.8 노드에서는 driver.version 을 1.9.9-3 이상으로 둔다.
+    kernelAllowlist: ["5.15.0-171-generic", "6.8.*"]
     containerdMinVersion: "1.7.0"
     # verifiedVersions: 검증된 driver version 화이트리스트.
     # 비어있으면 버전 검증 skip (backward compat). 추가 시 외 버전은 UnverifiedVersion 상태로 거부.
+    # 1.7.8 은 드라이버 설치 시험을 하지 않은 버전이다(목록에는 그대로 둠).
     verifiedVersions:
       - "1.7.8"
       - "1.9.8-3"
