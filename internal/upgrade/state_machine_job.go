@@ -74,6 +74,22 @@ func (m *UpgradeStateMachine) driverNotLoaded(ctx context.Context, nodeName, ven
 	return false, nil
 }
 
+// loadedHostVersion 은 NDR 에서 이 DUS 의 vendor·model 과 맞고 모듈이 로드된 첫 장치의 드라이버 버전이다. 맞는
+// 로드 장치나 NDR 이 없으면 빈 문자열이다. 로드되지 않은 장치는 보지 않는다 — 그 노드는 self-heal 재설치가 맡는다.
+func (m *UpgradeStateMachine) loadedHostVersion(ctx context.Context, state *v1alpha1.DriverUpgradeState) (string, error) {
+	var ndr v1alpha1.NodeDeviceReport
+	if err := m.Get(ctx, types.NamespacedName{Name: state.Spec.NodeName}, &ndr); err != nil {
+		return "", client.IgnoreNotFound(err)
+	}
+	for _, d := range ndr.Status.Devices {
+		if strings.EqualFold(d.Vendor, state.Spec.Vendor) && DeviceModelMatches(d.Model, state.Spec.Model) &&
+			d.DriverLoaded && d.DriverVersion != "" {
+			return d.DriverVersion, nil
+		}
+	}
+	return "", nil
+}
+
 // ─────────────────────────────────────────────
 // Upgrading (job): install Job 생성/재생성
 // ─────────────────────────────────────────────

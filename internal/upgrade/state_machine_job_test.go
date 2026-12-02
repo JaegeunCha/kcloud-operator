@@ -215,6 +215,183 @@ func TestHandleIdleJob_DriverLoaded_StaysIdle(t *testing.T) {
 	}
 }
 
+// makeNewDUS 는 컨트롤러가 방금 만든 DUS 다. 생성 때 status 가 버려져 상태·버전·전이 시각이 모두 비어 있다.
+// 전이 시각이 비어 있으면 Idle 쿨다운 가드가 동작하지 않는다(실제 새 DUS 와 같다).
+func makeNewDUS() *v1alpha1.DriverUpgradeState {
+	dus := makeJobDUS("", "", "")
+	dus.Status.LastTransitionTime = metav1.Time{}
+	return dus
+}
+
+// 새로 만든 DUS(currentVersion 빈 값)라도 목표 버전 드라이버가 로드돼 있으면 사이클을 열지 않는다. 지난 사이클이
+// 건 cordon 이 남아 있으면(Failed 뒤 DUS 삭제) Idle 로 맞추며 푼다.
+func TestHandleIdleJob_NewDUSWithLoadedTarget_AdoptsWithoutCycle(t *testing.T) {
+	dus := makeNewDUS()
+	dip := makeAptJobDIP(verNew)
+	sm := newUpgradeSMWithRecorder(dus, dip, makeNDRWithDriver(true, verNew), makeCordonedNode(dus.Name, nil))
+	if _, _, err := sm.handleIdle(context.Background(), dus, dip); err != nil {
+		t.Fatalf("handleIdle: %v", err)
+	}
+	if dus.Status.State != v1alpha1.UpgradeStateIdle || dus.Status.CurrentVersion != verNew {
+		t.Errorf("state=%q current=%q, want Idle·%s", dus.Status.State, dus.Status.CurrentVersion, verNew)
+	}
+	ev := drainEvents(sm)
+	if hasEvent(ev, "InstallRequired") || !hasEvent(ev, "CurrentVersionAdopted") {
+		t.Errorf("events=%v, want CurrentVersionAdopted·InstallRequired 없음", ev)
+	}
+	if getNode(t, sm).Spec.Unschedulable {
+		t.Error("지난 사이클이 건 cordon 이 남음")
+	}
+}
+
+// 로드된 버전이 목표보다 낮으면 채택 뒤 일반 업그레이드 경로로 간다 — 이전 버전이 롤백 대상이 된다.
+func TestHandleIdleJob_NewDUSWithOlderLoaded_UpgradesWithRollbackTarget(t *testing.T) {
+	dus := makeNewDUS()
+	dip := makeAptJobDIP(verNew) // autoUpgrade=true
+	sm := newUpgradeSMWithRecorder(dus, dip, makeNDRWithDriver(true, verOld))
+	if _, _, err := sm.handleIdle(context.Background(), dus, dip); err != nil {
+		t.Fatalf("handleIdle: %v", err)
+	}
+	if dus.Status.State != v1alpha1.UpgradeStateRequired || dus.Status.PreviousVersion != verOld {
+		t.Errorf("state=%q previous=%q, want UpgradeRequired·%s", dus.Status.State, dus.Status.PreviousVersion, verOld)
+	}
+}
+
+// 같은 경우에 autoUpgrade=false 면 사이클을 열지 않고 현재 버전만 기록한다.
+func TestHandleIdleJob_NewDUSWithOlderLoaded_AutoUpgradeOff_NoCycle(t *testing.T) {
+	dus := makeNewDUS()
+	dip := makeJobDIP(verNew, imgNew, false, true)
+	sm := newUpgradeSMWithRecorder(dus, dip, makeNDRWithDriver(true, verOld))
+	if _, _, err := sm.handleIdle(context.Background(), dus, dip); err != nil {
+		t.Fatalf("handleIdle: %v", err)
+	}
+	if dus.Status.State != v1alpha1.UpgradeStateIdle || dus.Status.CurrentVersion != verOld {
+		t.Errorf("state=%q current=%q, want Idle·%s", dus.Status.State, dus.Status.CurrentVersion, verOld)
+	}
+}
+
+// 장치 중 하나라도 로드되지 않았으면 채택 뒤에도 설치(복구) 사이클을 연다.
+func TestHandleIdleJob_NewDUSPartiallyLoaded_StillReinstalls(t *testing.T) {
+	dus := makeNewDUS()
+	dip := makeAptJobDIP(verNew)
+	ndr := makeNDRWithDriver(true, verNew)
+	ndr.Status.Devices = append(ndr.Status.Devices,
+		v1alpha1.DeviceEntry{Vendor: jVendor, Model: jModel, DriverLoaded: false, DriverVersion: verNew})
+	sm := newUpgradeSMWithRecorder(dus, dip, ndr)
+	if _, _, err := sm.handleIdle(context.Background(), dus, dip); err != nil {
+		t.Fatalf("handleIdle: %v", err)
+	}
+	if dus.Status.State != v1alpha1.UpgradeStateRequired {
+		t.Errorf("state=%q, want UpgradeRequired(일부 장치 미로드 복구)", dus.Status.State)
+	}
+}
+
+// 모듈이 로드되지 않은 노드는 새 DUS 라도 버전을 채택하지 않고 설치 사이클을 연다.
+func TestHandleIdleJob_NewDUSDriverNotLoaded_InstallsWithoutAdoption(t *testing.T) {
+	dus := makeNewDUS()
+	dip := makeAptJobDIP(verNew)
+	sm := newUpgradeSMWithRecorder(dus, dip, makeNDRWithDriver(false, verNew))
+	if _, _, err := sm.handleIdle(context.Background(), dus, dip); err != nil {
+		t.Fatalf("handleIdle: %v", err)
+	}
+	if dus.Status.State != v1alpha1.UpgradeStateRequired || dus.Status.CurrentVersion != "" {
+		t.Errorf("state=%q current=%q, want UpgradeRequired·빈 값", dus.Status.State, dus.Status.CurrentVersion)
+	}
+	if ev := drainEvents(sm); hasEvent(ev, "CurrentVersionAdopted") || !hasEvent(ev, "InstallRequired") {
+		t.Errorf("events=%v, want InstallRequired·CurrentVersionAdopted 없음", ev)
+	}
+}
+
+// 이미 기록된 currentVersion 은 로드된 버전으로 덮지 않고 채택 이벤트도 내지 않는다.
+func TestHandleIdleJob_RecordedCurrentVersion_NotAdopted(t *testing.T) {
+	dus := makeJobDUS(v1alpha1.UpgradeStateIdle, verNew, verNew)
+	dip := makeAptJobDIP(verNew)
+	sm := newUpgradeSMWithRecorder(dus, dip, makeNDRWithDriver(true, verOld))
+	if _, _, err := sm.handleIdle(context.Background(), dus, dip); err != nil {
+		t.Fatalf("handleIdle: %v", err)
+	}
+	if dus.Status.CurrentVersion != verNew {
+		t.Errorf("current=%q, want %s(기록된 값 유지)", dus.Status.CurrentVersion, verNew)
+	}
+	if ev := drainEvents(sm); hasEvent(ev, "CurrentVersionAdopted") {
+		t.Errorf("events=%v, want CurrentVersionAdopted 없음", ev)
+	}
+}
+
+// 사이클 없이 Idle 에 머물 때(버전 일치, autoUpgrade=false) 이 DUS 가 건 cordon 은 풀고 남의 cordon 은 둔다. 사람이
+// 먼저 uncordon 해 소유 표식만 남았으면 표식을 지운다. 같은 노드의 다른 DUS(다른 벤더)가 남긴 표식은 cordon 여부와
+// 무관하게 건드리지 않는다. 새 DUS(state 빈 값)는 목표 버전을 채워 Idle 로 맞춘다.
+func TestHandleIdleJob_SettleIdle_ReleasesOwnCordonOnly(t *testing.T) {
+	const self, other = "self", "n1-furiosa" // owner 값: self = 이 DUS, 그 밖은 다른 DUS 이름
+	for _, path := range []struct {
+		name        string
+		current     string
+		autoUpgrade bool
+	}{
+		{"버전 일치", verNew, true},
+		{"autoUpgrade=false", verOld, false},
+	} {
+		for _, tc := range []struct {
+			name              string
+			owner             string
+			cordoned          bool
+			wantUnschedulable bool
+			wantMarker        string
+		}{
+			{"own", self, true, false, ""},
+			{"foreign", "", true, true, ""},
+			{"stale 표식", self, false, false, ""},
+			{"다른 DUS 표식·cordon", other, true, true, other},
+			{"다른 DUS 표식·schedulable", other, false, false, other},
+		} {
+			t.Run(path.name+"/"+tc.name, func(t *testing.T) {
+				dus := makeJobDUS("", path.current, "")
+				owner := tc.owner
+				if owner == self {
+					owner = dus.Name
+				}
+				node := makeCordonedNode(owner, nil)
+				node.Spec.Unschedulable = tc.cordoned
+				dip := makeJobDIP(verNew, imgNew, path.autoUpgrade, true)
+				sm := newUpgradeSMWithRecorder(dus, dip, node, makeNDRWithDriver(true, path.current))
+				if _, _, err := sm.handleIdle(context.Background(), dus, dip); err != nil {
+					t.Fatalf("handleIdle: %v", err)
+				}
+				n := getNode(t, sm)
+				if n.Spec.Unschedulable != tc.wantUnschedulable {
+					t.Errorf("Unschedulable=%v, want %v", n.Spec.Unschedulable, tc.wantUnschedulable)
+				}
+				if got := n.Annotations[cordonOwnerAnnotationKey]; got != tc.wantMarker {
+					t.Errorf("소유 표식=%q, want %q", got, tc.wantMarker)
+				}
+				if dus.Status.State != v1alpha1.UpgradeStateIdle || dus.Status.DesiredVersion != verNew {
+					t.Errorf("state=%q desired=%q, want Idle·%s", dus.Status.State, dus.Status.DesiredVersion, verNew)
+				}
+			})
+		}
+	}
+}
+
+// 같은 벤더라도 모델이 다른 장치에 로드된 드라이버 버전은 채택하지 않는다. 이 DUS 의 장치는 로드 여부를 알 수 없으므로
+// 종전대로 설치 사이클을 연다.
+func TestHandleIdleJob_NewDUSOtherModelLoaded_NotAdopted(t *testing.T) {
+	dus := makeNewDUS()
+	dus.Spec.Model = "a30"
+	dip := makeAptJobDIP(verNew)
+	ndr := makeNDRWithDriver(true, verNew)
+	ndr.Status.Devices[0].Model = "h100"
+	sm := newUpgradeSMWithRecorder(dus, dip, ndr)
+	if _, _, err := sm.handleIdle(context.Background(), dus, dip); err != nil {
+		t.Fatalf("handleIdle: %v", err)
+	}
+	if dus.Status.State != v1alpha1.UpgradeStateRequired || dus.Status.CurrentVersion != "" {
+		t.Errorf("state=%q current=%q, want UpgradeRequired·빈 값", dus.Status.State, dus.Status.CurrentVersion)
+	}
+	if ev := drainEvents(sm); hasEvent(ev, "CurrentVersionAdopted") {
+		t.Errorf("events=%v, want CurrentVersionAdopted 없음", ev)
+	}
+}
+
 // driverNotLoaded 헬퍼 단위 검증.
 func TestDriverNotLoaded(t *testing.T) {
 	mkNDR := func(loaded bool) *v1alpha1.NodeDeviceReport {

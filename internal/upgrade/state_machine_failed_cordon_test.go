@@ -3,7 +3,7 @@
 // 상세: 한 벤더의 드라이버 소실로 DUS 가 Failed 로 착지하면 그 사이클이 건 cordon 이 영구히 남아 같은 노드의
 //   다른 벤더 장치까지 배치 불가가 된다(k8s 1.34 라이브 검증에서 관측한 결함). 해제되는 쪽과 해제되지 않는 쪽
 //   (광고가 아직 살아 있음 / 남이 건 cordon / 진행 중 상태)을 함께 고정한다.
-// 생성일: 2026-08-05 | 수정일: 2026-11-16
+// 생성일: 2026-08-05 | 수정일: 2026-12-02
 // ============================================================
 
 package upgrade
@@ -309,4 +309,63 @@ func TestFailedCordonRecheckInterval_IsPositive(t *testing.T) {
 		t.Fatalf("failedCordonRecheckInterval=%v, want > 0", failedCordonRecheckInterval)
 	}
 	_ = time.Second
+}
+
+// ── 시험 6: 사람이 uncordon 한 뒤 남은 stale 소유 표식을 Failed 에 머무는 동안 정리 ──────
+// 사람이 kubectl uncordon 하면 Unschedulable=false 가 되지만 소유 표식은 남는다. 표식이 남은 채 다른 주체가 같은
+// 노드를 cordon 하면 복구 탈출이나 새 DUS 의 Idle 판정이 그 cordon 을 이 DUS 의 것으로 알고 푼다.
+func TestHandleFailed_ReapsStaleClaimOnHumanUncordon(t *testing.T) {
+	dus := makeFailedDUS("nvidia")
+	dip := makeCordonTestDIP()
+	// 1. 이 DUS 의 cordon: Unschedulable=true, 소유 표식=이 DUS.
+	sm := newUpgradeSMWithRecorder(dus, dip, makeCordonedNode(jDUSNm, corev1.ResourceList{"nvidia.com/gpu": qty(0)}))
+
+	// 2. 사람 uncordon: Unschedulable=false 로 뒤집되 표식은 그대로 둔다.
+	uncordoned := getNode(t, sm)
+	uncordoned.Spec.Unschedulable = false
+	if err := sm.Update(context.Background(), uncordoned); err != nil {
+		t.Fatalf("사람 uncordon 시뮬 실패: %v", err)
+	}
+
+	// 3. handleFailed 1회 → 표식을 지워야 한다.
+	if _, _, err := sm.TransitionState(context.Background(), dus, dip); err != nil {
+		t.Fatalf("TransitionState 실패: %v", err)
+	}
+	afterReap := getNode(t, sm)
+	if afterReap.Spec.Unschedulable {
+		t.Fatal("사람이 uncordon 한 노드가 다시 cordon 됨")
+	}
+	if _, ok := afterReap.Annotations[cordonOwnerAnnotationKey]; ok {
+		t.Error("stale 소유 표식 잔류 — Failed 에 머무는 동안 정리되지 않았다")
+	}
+
+	// 4. 다른 주체가 같은 노드를 cordon(표식 없음).
+	afterReap.Spec.Unschedulable = true
+	if err := sm.Update(context.Background(), afterReap); err != nil {
+		t.Fatalf("남의 cordon 시뮬 실패: %v", err)
+	}
+
+	// 5. handleFailed → 표식이 이미 정리됐으므로 남의 cordon 을 풀지 않는다.
+	if _, _, err := sm.TransitionState(context.Background(), dus, dip); err != nil {
+		t.Fatalf("TransitionState 실패: %v", err)
+	}
+	if !getNode(t, sm).Spec.Unschedulable {
+		t.Error("남의 cordon 을 오인 해제함 — stale 표식 정리 미작동")
+	}
+}
+
+// 같은 노드의 다른 DUS(다른 벤더)가 남긴 표식은 schedulable 노드에서도 지우지 않는다.
+func TestHandleFailed_KeepsOtherDUSClaimOnSchedulableNode(t *testing.T) {
+	dus := makeFailedDUS("nvidia")
+	dip := makeCordonTestDIP()
+	node := makeCordonedNode(jNode+"-furiosa", nil)
+	node.Spec.Unschedulable = false
+	sm := newUpgradeSMWithRecorder(dus, dip, node)
+
+	if _, _, err := sm.TransitionState(context.Background(), dus, dip); err != nil {
+		t.Fatalf("TransitionState 실패: %v", err)
+	}
+	if got := getNode(t, sm).Annotations[cordonOwnerAnnotationKey]; got != jNode+"-furiosa" {
+		t.Errorf("다른 DUS 의 표식=%q, want %q 그대로", got, jNode+"-furiosa")
+	}
 }

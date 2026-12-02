@@ -4,7 +4,7 @@
 //       Idle → UpgradeRequired → PreFlight → Cordoning → Draining →
 //       Upgrading → Validating → Uncordoning → Idle (실패 시 Rollback)
 //       Rollback 도 maxRollbackAttempts 초과 시 터미널 Failed 로 전이 (자동 복구 중단).
-// 생성일: 2026-04-13 | 수정일: 2026-12-01
+// 생성일: 2026-04-13 | 수정일: 2026-12-02
 // ============================================================
 
 package upgrade
@@ -434,19 +434,55 @@ func (m *UpgradeStateMachine) handleStoppedBeforeCycle(
 	return true, 60 * time.Second, nil
 }
 
+// selfHealNeeded 는 Job 모드에서 버전과 무관하게 설치가 필요한지다 — 현재 버전이 없거나(첫 설치) NDR 이 이
+// 벤더·모델 장치를 driverLoaded=false 로 보고하면(모듈 언로드·crash) 참이다. handleIdle 의 self-heal 과
+// 종점 탈출 판정(cycleNeeded)이 같이 쓴다.
+func (m *UpgradeStateMachine) selfHealNeeded(ctx context.Context, state *v1alpha1.DriverUpgradeState, current string) (bool, error) {
+	if current == "" {
+		return true, nil
+	}
+	return m.driverNotLoaded(ctx, state.Spec.NodeName, state.Spec.Vendor, state.Spec.Model)
+}
+
 // cycleNeeded 는 handleIdle 이 정책 목표로 사이클을 열 입력인지다 — 목표가 있고 현재 버전(컨트롤러가 NDR 로 동기화)과
-// 다르거나, Job 모드에서 버전이 같아도 장치가 driverLoaded=false 면(self-heal) 참이다. 종점 탈출이 이 판정을 쓴다 —
-// handleIdle 과 다르게 판정하면 둘 사이를 오가며 경고가 반복된다.
+// 다르거나, Job 모드에서 self-heal 이 필요하면 참이다. Job 모드의 빈 현재 버전은 handleIdle(adoptLoadedVersion)처럼
+// 로드된 호스트 버전으로 본다. 종점 탈출이 이 판정을 쓴다 — handleIdle 과 다르게 판정하면 둘 사이를 오가며 경고가
+// 반복된다.
 func (m *UpgradeStateMachine) cycleNeeded(ctx context.Context, state *v1alpha1.DriverUpgradeState,
 	policy *v1alpha1.DriverInstallPolicy) (bool, error) {
 	desired := policy.Spec.Driver.Version
 	if desired == "" {
 		return false, nil
 	}
-	if desired != state.Status.CurrentVersion || !isJobMode(policy) {
-		return desired != state.Status.CurrentVersion, nil
+	current := state.Status.CurrentVersion
+	if !isJobMode(policy) {
+		return desired != current, nil
 	}
-	return m.driverNotLoaded(ctx, state.Spec.NodeName, state.Spec.Vendor, state.Spec.Model)
+	if current == "" {
+		loaded, err := m.loadedHostVersion(ctx, state)
+		if err != nil {
+			return false, err
+		}
+		current = loaded
+	}
+	if desired != current {
+		return true, nil
+	}
+	return m.selfHealNeeded(ctx, state, current)
+}
+
+// adoptLoadedVersion 은 새로 만든 DUS 의 currentVersion 이 비어 있고 노드에 드라이버가 로드돼 있으면
+// (loaded) 그 버전을 현재 버전으로 기록한다. 빈 현재 버전 때문에 정상 노드에서 복구 사이클(cordon·drain)이
+// 열리는 것을 막는 처리이고, 사이클을 열지 않는다는 보장은 아니다. 기록한 뒤에도 버전이 다르면 업그레이드
+// 게이트를, 일부 장치가 로드되지 않았으면 복구 판정을 기존대로 거친다. 돌려주는 값은 호출 뒤의
+// currentVersion 이다. 기록된 값이 있으면 덮어쓰지 않는다. Job 모드 블록에서만 호출한다(데몬셋·TrackOnly 뒤).
+func (m *UpgradeStateMachine) adoptLoadedVersion(state *v1alpha1.DriverUpgradeState, loaded string) string {
+	if state.Status.CurrentVersion == "" && loaded != "" {
+		state.Status.CurrentVersion = loaded
+		m.Recorder.Eventf(state, corev1.EventTypeNormal, "CurrentVersionAdopted",
+			"노드 %s 에 로드된 드라이버 %s 를 현재 버전으로 기록(새 DriverUpgradeState)", state.Spec.NodeName, loaded)
+	}
+	return state.Status.CurrentVersion
 }
 
 // handleIdle: 버전 불일치 감지 시 UpgradeRequired로 전이
@@ -475,18 +511,19 @@ func (m *UpgradeStateMachine) handleIdle(
 
 	// Job 모드는 상주 DS 가 없어 driverLoaded=false(초기 미설치 / 재부팅·수동 rmmod
 	// 로 모듈 언로드 / 드라이버 crash) 상태를 스스로 복구할 수 없다. 따라서 desired 버전이 지정돼
-	// 있고 (a) 아직 아무 버전도 없거나(currentVersion=="") (b) NDR 이 driverLoaded=false 를 보고하면,
+	// 있고 (a) 아직 아무 버전도 없고 로드된 드라이버도 없거나 (b) NDR 이 driverLoaded=false 를 보고하면,
 	// 버전 일치 여부와 무관하게 install Job 을 트리거한다. autoUpgrade 무관(설치/복구는 기대된
 	// 동작) — daemonset 의 DS pod 가 항상 modprobe 로 재로딩하는 것과 동등성을 맞춘다.
 	// 버전 변경 업그레이드(driver 는 로드됐고 desired 만 상이)는 아래 autoUpgrade 게이트를 존중한다.
 	if isJobMode(policy) && desiredVersion != "" {
-		needInstall := currentVersion == ""
-		if !needInstall {
-			notLoaded, err := m.driverNotLoaded(ctx, state.Spec.NodeName, state.Spec.Vendor, state.Spec.Model)
-			if err != nil {
-				return false, 0, err
-			}
-			needInstall = notLoaded
+		loaded, err := m.loadedHostVersion(ctx, state)
+		if err != nil {
+			return false, 0, err
+		}
+		currentVersion = m.adoptLoadedVersion(state, loaded)
+		needInstall, err := m.selfHealNeeded(ctx, state, currentVersion)
+		if err != nil {
+			return false, 0, err
 		}
 		if needInstall {
 			if restored := heldRestoreVersion(state); restored != "" {
@@ -523,18 +560,14 @@ func (m *UpgradeStateMachine) handleIdle(
 		// 거치지 않으므로 status.state 가 빈 문자열로 남는다. 여기서 1회 Idle 로 정규화하여
 		// `kubectl get dus` STATE 와 메트릭이 Idle 을 명확히 보고하도록 한다.
 		// 이미 Idle 이면 재기록하지 않아 LastTransitionTime/IdleCooldown churn 을 피한다.
-		if state.Status.State == "" {
-			return m.transitionTo(state, v1alpha1.UpgradeStateIdle,
-				"초기 상태 정규화 (버전 일치)", 60*time.Second)
-		}
-		return true, 60 * time.Second, nil
+		return m.settleIdle(ctx, state, desiredVersion, "초기 상태 정규화 (버전 일치)")
 	}
 
 	// autoUpgrade가 false이면 이벤트만 발행하고 Idle 유지
 	if policy.Spec.UpgradePolicy == nil || !policy.Spec.UpgradePolicy.AutoUpgrade {
 		m.Recorder.Eventf(state, corev1.EventTypeWarning, "UpgradeAvailable",
 			"드라이버 버전 불일치: current=%s desired=%s (autoUpgrade 비활성화)", currentVersion, desiredVersion)
-		return true, 60 * time.Second, nil
+		return m.settleIdle(ctx, state, desiredVersion, "초기 상태 정규화 (autoUpgrade 비활성화)")
 	}
 
 	if m.holdAfterRollback(state, policy, desiredVersion, currentVersion) {
@@ -1009,6 +1042,13 @@ func (m *UpgradeStateMachine) handleFailed(
 		// 한도에 걸린다.
 		state.Status.RollbackAttempts = 0
 		resetRebootTracking(&state.Status)
+
+		// 실패 사이클이 남긴 cordon 을 푼다. 이 탈출은 Uncordoning 경로를 거치지 않아 여기서 풀지 않으면 드라이버가
+		// 정상인데 노드가 cordon 된 채 남는다. ACPP quiesce(internal/partition/quiesce.go Cordon)와 운영자의 수동
+		// cordon 은 표식을 남기지 않으므로 소유 표식이 이 DUS 일 때만 푼다(releaseOwnCordon).
+		if err := m.releaseOwnCordon(ctx, state); err != nil {
+			return false, 0, fmt.Errorf("복구 탈출 중 노드 uncordon 실패: %w", err)
+		}
 		return m.transitionTo(state, v1alpha1.UpgradeStateIdle,
 			fmt.Sprintf("복구 확인(%s): 목표 버전 도달·드라이버 로드", state.Status.DesiredVersion),
 			60*time.Second)
@@ -1021,6 +1061,12 @@ func (m *UpgradeStateMachine) handleFailed(
 			return false, 0, nil
 		}
 		return false, 0, err
+	}
+
+	// 사람이 먼저 uncordon 해 표식만 남았으면 지운다. Failed 에 머무는 동안 표식이 남으면 사람이 정비용으로
+	// 다시 cordon 한 노드를 복구 탈출이나 새 DUS 의 Idle 판정이 이 DUS 의 cordon 으로 알고 푼다.
+	if err := m.reapStaleCordonClaim(ctx, &node, state); err != nil {
+		return false, 0, fmt.Errorf("stale cordon claim 정리 실패: %w", err)
 	}
 
 	// 왜 푸는가: Furiosa 드라이버가 사라진 혼재 노드에서 DUS 는 Draining("노드 cordon 완료") →
@@ -1644,6 +1690,49 @@ func (m *UpgradeStateMachine) uncordonNode(ctx context.Context, nodeName string,
 	m.Recorder.Eventf(state, corev1.EventTypeNormal, "NodeUpgradeLabelRemoved",
 		"노드 %s에서 npu.ai/driver-upgrading + driver-upgrading-blocking 라벨 모두 제거 (device-plugin 재스케줄 허용)", nodeName)
 	return nil
+}
+
+// settleIdle 은 사이클을 열지 않고 Idle 에 머무는 경로의 공통 마무리다. 직전 사이클이 cordon 한 채
+// Failed 로 끝난 노드의 자기 cordon 을 풀고, state=="" 인 새 DUS 는 목표 버전을 채워 Idle 로 1회 정규화한다.
+// 이미 Idle 이면 재기록하지 않아 LastTransitionTime/IdleCooldown churn 을 피한다.
+func (m *UpgradeStateMachine) settleIdle(ctx context.Context, state *v1alpha1.DriverUpgradeState, desiredVersion, reason string) (bool, time.Duration, error) {
+	if err := m.releaseOwnCordon(ctx, state); err != nil {
+		return false, 0, fmt.Errorf("idle 복귀 중 자기 cordon 해제 실패: %w", err)
+	}
+	if state.Status.State == "" {
+		state.Status.DesiredVersion = desiredVersion
+		return m.transitionTo(state, v1alpha1.UpgradeStateIdle, reason, 60*time.Second)
+	}
+	return true, 60 * time.Second, nil
+}
+
+// releaseOwnCordon 은 이 DUS 가 건 cordon 이 노드에 남아 있으면 푼다(handleFailed 복구 탈출과
+// handleIdle 이 공유). 소유 표식이 없거나 남의 이름이면 그 cordon 은 남겨 둔다. 노드가 없으면 할 일이 없다.
+// 사람이 먼저 uncordon 해 표식만 남았으면 표식을 지운다(reapStaleCordonClaim).
+func (m *UpgradeStateMachine) releaseOwnCordon(ctx context.Context, state *v1alpha1.DriverUpgradeState) error {
+	var node corev1.Node
+	if err := m.Get(ctx, types.NamespacedName{Name: state.Spec.NodeName}, &node); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if err := m.reapStaleCordonClaim(ctx, &node, state); err != nil {
+		return fmt.Errorf("stale cordon claim 정리 실패: %w", err)
+	}
+	if node.Spec.Unschedulable && node.Annotations[cordonOwnerAnnotationKey] == state.Name {
+		return m.uncordonNode(ctx, state.Spec.NodeName, state)
+	}
+	return nil
+}
+
+// reapStaleCordonClaim 은 노드가 schedulable 인데 이 DUS 의 소유 표식이 남아 있으면 표식을 지운다. 사람이
+// uncordon 한 뒤 표식이 남으면 나중에 다른 주체가 건 cordon 을 이 DUS 의 것으로 알고 푼다(표식의 수명은
+// cordon 의 수명과 같아야 한다).
+func (m *UpgradeStateMachine) reapStaleCordonClaim(ctx context.Context, node *corev1.Node, state *v1alpha1.DriverUpgradeState) error {
+	if node.Spec.Unschedulable || node.Annotations[cordonOwnerAnnotationKey] != state.Name {
+		return nil
+	}
+	patch := client.MergeFrom(node.DeepCopy())
+	delete(node.Annotations, cordonOwnerAnnotationKey)
+	return m.Patch(ctx, node, patch)
 }
 
 // clearUpgradingLabel은 Failed 전이 시 device-plugin 재스케줄이 가능하도록

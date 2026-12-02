@@ -264,24 +264,27 @@ func TestHandleKernelNotAllowed_Exits(t *testing.T) {
 
 // 사이클이 더 필요 없으면(목표 버전이 이미 로드됨) 커널이 여전히 목록 밖이어도 종점에서 Idle 로 돌아간다 — 같은
 // 입력의 Idle 은 사이클을 열지 않으므로 종점에 남기면 목표가 깔린 노드가 KernelNotAllowed 로 보인다. 판정은
-// handleIdle 과 같다: Job 모드는 현재 버전 일치 + 로드되지 않은 장치 없음, daemonset 모드는 버전 일치. 장치 하나라도
-// 로드되지 않았으면 self-heal 이 필요해 머문다(Idle 과 오가지 않는다).
+// handleIdle 과 같다: Job 모드는 현재 버전 일치 + 로드되지 않은 장치 없음, daemonset 모드는 버전 일치. Job 모드의 빈
+// 현재 버전(새 DUS)은 로드된 버전으로 본다. 장치 하나라도 로드되지 않았으면 self-heal 이 필요해 머문다(Idle 과 오가지
+// 않는다).
 func TestHandleKernelNotAllowed_ExitsWhenCycleNotNeeded(t *testing.T) {
 	partial := makeNDRWithDriver(true, verNew)
 	partial.Status.Devices = append(partial.Status.Devices, v1alpha1.DeviceEntry{Vendor: jVendor, Model: jModel})
 	for _, c := range []struct {
 		name      string
 		jobMode   bool
+		current   string
 		ndr       *v1alpha1.NodeDeviceReport
 		wantState string
 	}{
-		{"Job 모드 목표 로드됨", true, makeNDRWithDriver(true, verNew), v1alpha1.UpgradeStateIdle},
-		{"daemonset 모드 버전 일치", false, makeNDRWithDriver(true, verNew), v1alpha1.UpgradeStateIdle},
-		{"Job 모드 장치 일부 미로드", true, partial, v1alpha1.UpgradeStateKernelNotAllowed},
+		{"Job 모드 목표 로드됨", true, verNew, makeNDRWithDriver(true, verNew), v1alpha1.UpgradeStateIdle},
+		{"Job 모드 새 DUS·목표 로드됨", true, "", makeNDRWithDriver(true, verNew), v1alpha1.UpgradeStateIdle},
+		{"daemonset 모드 버전 일치", false, verNew, makeNDRWithDriver(true, verNew), v1alpha1.UpgradeStateIdle},
+		{"Job 모드 장치 일부 미로드", true, verNew, partial, v1alpha1.UpgradeStateKernelNotAllowed},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			for _, start := range []string{v1alpha1.UpgradeStateKernelNotAllowed, v1alpha1.UpgradeStateIdle} {
-				dus := makeJobDUS(start, verNew, verNew)
+				dus := makeJobDUS(start, c.current, verNew)
 				dip := makeJobDIP(verNew, imgNew, true, true)
 				if !c.jobMode {
 					dip.Spec.Driver.Mode = ""
