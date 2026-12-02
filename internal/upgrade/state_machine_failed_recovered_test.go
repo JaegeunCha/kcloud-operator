@@ -3,7 +3,7 @@
 // 탈출 경로 단위 테스트
 // 상세: Failed 가 이미 정책을 만족한 노드를 Idle 로 내보내는 탈출 조건과 그 경계(버전 불일치·
 //       NDR 로드 버전·driverModule 검증·NDR 없음·cordon 소유권)를 고정한다.
-// 생성일: 2026-08-07 | 수정일: 2026-10-13
+// 생성일: 2026-08-07 | 수정일: 2026-12-03
 // ============================================================
 
 package upgrade
@@ -191,6 +191,30 @@ func TestFailedStateRecovered_LeavesForeignCordon(t *testing.T) {
 	}
 	if !got.Spec.Unschedulable {
 		t.Error("Idle 로 탈출했는데 남의 cordon 이 풀렸다 — 파티션 적용 중이거나 정비 중인 노드에 파드가 들어간다")
+	}
+}
+
+// ── 시험 5b: Failed→Idle 탈출이 같은 노드의 다른 DUS 가 건 cordon 을 건드리지 않는다 ──────
+// 혼재 노드에서 다른 벤더 DUS 가 남긴 표식은 이 DUS 의 이름이 아니다. 표식이 있다는 사실만으로 풀면 다른 벤더
+// 사이클의 cordon 과 라벨을 푼다.
+func TestFailedStateRecovered_LeavesOtherDUSCordon(t *testing.T) {
+	dus := makeFailedDUSWithVersions(verNew, verNew)
+	dip := makeCordonTestDIP()
+	other := jNode + "-furiosa"
+	node := makeCordonedNode(other, nil)
+	node.Labels = map[string]string{driverUpgradingLabelKey: labelValueTrue}
+	sm := newUpgradeSMWithRecorder(dus, dip, node, makeNDRWithDriver(true, verNew))
+
+	if _, _, err := sm.TransitionState(context.Background(), dus, dip); err != nil {
+		t.Fatalf("TransitionState 실패: %v", err)
+	}
+	if dus.Status.State != v1alpha1.UpgradeStateIdle {
+		t.Fatalf("state=%q, want Idle", dus.Status.State)
+	}
+	n := getNode(t, sm)
+	if !n.Spec.Unschedulable || n.Annotations[cordonOwnerAnnotationKey] != other || n.Labels[driverUpgradingLabelKey] != labelValueTrue {
+		t.Errorf("Unschedulable=%v 표식=%q labels=%v, want cordon·표식 %q·라벨 그대로", n.Spec.Unschedulable,
+			n.Annotations[cordonOwnerAnnotationKey], n.Labels, other)
 	}
 }
 

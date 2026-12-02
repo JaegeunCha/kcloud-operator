@@ -2,7 +2,7 @@
 // state_machine_job_test.go: Job 모드 상태 핸들러 단위 테스트
 // 상세: fake client 기반. handleIdle 초기설치, handleUpgradingJob/handleValidatingJob/
 //       handleRollbackJob 전이, daemonset 무영향(isJobMode), 지난 사이클이 남긴 완료 Job 의 재사용 금지를 검증한다.
-// 생성일: 2026-07-16 | 수정일: 2026-11-29
+// 생성일: 2026-07-16 | 수정일: 2026-12-03
 // ============================================================
 
 package upgrade
@@ -291,32 +291,31 @@ func TestHandleIdleJob_NewDUSWithOlderLoaded_AutoUpgradeOff_NoCycle(t *testing.T
 	}
 }
 
-// autoUpgrade=false 로 Idle 에 돌아올 때 이 DUS 가 건 cordon 은 풀고, 남의 cordon 은 둔다.
+// autoUpgrade=false 로 Idle 에 돌아올 때 이 DUS 가 건 cordon 은 풀고, 남의 cordon 은 둔다. 같은 노드의 다른
+// DUS(다른 벤더)가 남긴 표식의 cordon 은 표식과 함께 그대로 둔다.
 func TestHandleIdleJob_AutoUpgradeOff_ReleasesOwnCordonOnly(t *testing.T) {
+	other := jNode + "-furiosa"
 	for _, tc := range []struct {
-		name, owner string
-		wantCordon  bool
+		name, owner, wantMarker string
+		wantCordon              bool
 	}{
-		{"own", "", false},
-		{"foreign", "", true},
+		{"own", jDUSNm, "", false},
+		{"foreign", "", "", true},
+		{"다른 DUS 표식", other, other, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dus := makeNewDUS()
-			owner := ""
-			if !tc.wantCordon {
-				owner = dus.Name
-			}
 			dip := makeJobDIP(verNew, imgNew, false, true)
-			sm := newUpgradeSMWithRecorder(dus, dip, makeNDRWithDriver(true, verOld), makeCordonedNode(owner, nil))
-			if _, _, err := sm.handleIdle(context.Background(), dus, dip); err != nil {
-				t.Fatalf("handleIdle: %v", err)
+			sm := newUpgradeSMWithRecorder(dus, dip, makeNDRWithDriver(true, verOld), makeCordonedNode(tc.owner, nil))
+			if _, _, err := sm.TransitionState(context.Background(), dus, dip); err != nil {
+				t.Fatalf("TransitionState: %v", err)
 			}
 			n := getNode(t, sm)
 			if n.Spec.Unschedulable != tc.wantCordon {
 				t.Errorf("Unschedulable=%v, want %v", n.Spec.Unschedulable, tc.wantCordon)
 			}
-			if _, ok := n.Annotations[cordonOwnerAnnotationKey]; ok {
-				t.Errorf("소유 annotation 이 남음")
+			if got := n.Annotations[cordonOwnerAnnotationKey]; got != tc.wantMarker {
+				t.Errorf("소유 표식=%q, want %q", got, tc.wantMarker)
 			}
 			if dus.Status.DesiredVersion != verNew {
 				t.Errorf("desired=%q, want %s", dus.Status.DesiredVersion, verNew)

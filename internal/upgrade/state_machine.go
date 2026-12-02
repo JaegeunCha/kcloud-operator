@@ -2,7 +2,7 @@
 // state_machine.go: Driver Upgrade 상태 머신
 // 상세: 노드별 드라이버 업그레이드 상태 전이를 관리한다. Idle → UpgradeRequired → PreFlight →
 //       Cordoning → Draining → Upgrading → Validating → Uncordoning → Idle(실패 시 Rollback).
-// 생성일: 2026-04-13 | 수정일: 2026-11-29
+// 생성일: 2026-04-13 | 수정일: 2026-12-03
 // ============================================================
 
 package upgrade
@@ -178,6 +178,10 @@ func (m *UpgradeStateMachine) TransitionState(
 			}
 		}
 	}
+
+	// 판정 전후 상태가 모두 사이클을 닫은 상태면 판정 뒤에 이 DUS 가 건 cordon 을 푼다(releaseClosedStateCordon).
+	// 판정이 사이클을 열면 cordon 은 그 사이클로 이어진다.
+	defer m.releaseClosedStateCordon(ctx, state, state.Status.State, &err)
 
 	switch state.Status.State {
 	case "", v1alpha1.UpgradeStateIdle:
@@ -668,7 +672,7 @@ func (m *UpgradeStateMachine) handleIdle(
 		// 거치지 않으므로 status.state 가 빈 문자열로 남는다. 여기서 1회 Idle 로 정규화하여
 		// `kubectl get dus` STATE 와 메트릭이 Idle 을 명확히 보고하도록 한다.
 		// 이미 Idle 이면 재기록하지 않아 LastTransitionTime/IdleCooldown churn 을 피한다.
-		return m.settleIdle(ctx, state, desiredVersion, "초기 상태 정규화 (버전 일치)")
+		return m.settleIdle(state, desiredVersion, "초기 상태 정규화 (버전 일치)")
 	}
 
 	// verifiedVersions 화이트리스트 검사는 autoUpgrade 게이트보다 앞이다 — 허용 목록 밖 버전은
@@ -692,7 +696,7 @@ func (m *UpgradeStateMachine) handleIdle(
 	if policy.Spec.UpgradePolicy == nil || !policy.Spec.UpgradePolicy.AutoUpgrade {
 		m.Recorder.Eventf(state, corev1.EventTypeWarning, "UpgradeAvailable",
 			"드라이버 버전 불일치: current=%s desired=%s (autoUpgrade 비활성화)", currentVersion, desiredVersion)
-		return m.settleIdle(ctx, state, desiredVersion, "초기 상태 정규화 (autoUpgrade 비활성화)")
+		return m.settleIdle(state, desiredVersion, "초기 상태 정규화 (autoUpgrade 비활성화)")
 	}
 
 	if m.holdAfterRollback(state, policy, desiredVersion, currentVersion) {
@@ -1372,6 +1376,14 @@ func (m *UpgradeStateMachine) handleFailed(
 		return true, failedCordonRecheckInterval, nil
 	}
 
+	// 해제 조건 (d) 같은 노드의 다른 DUS 가 슬롯을 쥔 사이클 중이 아니다. 그 사이클도 이 cordon 에 기대고 있다(releaseOwnCordon).
+	if busy, err := m.otherUpgradeActiveOnNode(ctx, state); err != nil {
+		return false, 0, err
+	} else if busy {
+		logger.Info("Failed 터미널 상태 — cordon 유지(같은 노드의 다른 DUS 사이클 중)")
+		return true, failedCordonRecheckInterval, nil
+	}
+
 	// 해제. 소유권 표식도 같은 patch 로 지운다 — 표식이 남으면 사람이 다시 cordon 했을 때
 	// 우리가 또 푼다.
 	base := node.DeepCopy()
@@ -2000,7 +2012,9 @@ func (m *UpgradeStateMachine) uncordonNode(ctx context.Context, nodeName string,
 	}
 	base := node.DeepCopy()
 	changed := false
-	if node.Spec.Unschedulable {
+	// 다른 DUS 의 표식이 달린 cordon 은 그 DUS 가 푼다. 혼재 노드에서 이 사이클이 그 cordon 위에서 시작하면
+	// 이 사이클의 cordonNode 는 표식을 남기지 않는다. 라벨은 이 사이클의 것이라 지운다.
+	if owner := node.Annotations[cordonOwnerAnnotationKey]; node.Spec.Unschedulable && (owner == "" || owner == state.Name) {
 		node.Spec.Unschedulable = false
 		changed = true
 	}
@@ -2029,13 +2043,10 @@ func (m *UpgradeStateMachine) uncordonNode(ctx context.Context, nodeName string,
 	return nil
 }
 
-// settleIdle 은 사이클을 열지 않고 Idle 에 머무는 경로의 공통 마무리다. 직전 사이클이 cordon 한 채
-// Failed 로 끝난 노드의 자기 cordon 을 풀고, state=="" 인 새 DUS 는 목표 버전을 채워 Idle 로 1회 정규화한다.
-// 이미 Idle 이면 재기록하지 않아 LastTransitionTime/IdleCooldown churn 을 피한다.
-func (m *UpgradeStateMachine) settleIdle(ctx context.Context, state *v1alpha1.DriverUpgradeState, desiredVersion, reason string) (bool, time.Duration, error) {
-	if err := m.releaseOwnCordon(ctx, state); err != nil {
-		return false, 0, fmt.Errorf("idle 복귀 중 자기 cordon 해제 실패: %w", err)
-	}
+// settleIdle 은 사이클을 열지 않고 Idle 에 머무는 경로의 공통 마무리다. state=="" 인 새 DUS 는 목표 버전을 채워
+// Idle 로 1회 정규화한다. 이미 Idle 이면 재기록하지 않아 LastTransitionTime/IdleCooldown churn 을 피한다.
+// 직전 사이클이 남긴 자기 cordon 은 TransitionState 가 판정 뒤에 푼다(releaseClosedStateCordon).
+func (m *UpgradeStateMachine) settleIdle(state *v1alpha1.DriverUpgradeState, desiredVersion, reason string) (bool, time.Duration, error) {
 	if state.Status.State == "" {
 		state.Status.DesiredVersion = desiredVersion
 		return m.transitionTo(state, v1alpha1.UpgradeStateIdle, reason, 60*time.Second)
@@ -2043,8 +2054,29 @@ func (m *UpgradeStateMachine) settleIdle(ctx context.Context, state *v1alpha1.Dr
 	return true, 60 * time.Second, nil
 }
 
-// releaseOwnCordon 은 이 DUS 가 건 cordon 이 노드에 남아 있으면 푼다(handleFailed 복구 탈출과
-// handleIdle 이 공유). 소유 표식이 없거나 남의 이름이면 그 cordon 은 남겨 둔다. 노드가 없으면 할 일이 없다.
+// releaseClosedStateCordon 은 판정 전(before)과 판정 뒤 상태가 모두 사이클을 닫은 상태(UpgradeCycleClosed, Failed 제외)면
+// 이 DUS 가 건 cordon 을 푼다. 그 상태는 cordon 을 쥘 이유가 없다. TransitionState 가 상태별 분기 뒤에 defer 로 부르므로
+// 정착·롤백 보류·보고 전용 종점·사이클 앞 게이트·Secret 대기처럼 사이클을 열지 않는 분기도 모두 여기를 지나고,
+// 다른 DUS 사이클 때문에 미룬 해제도 그 사이클이 끝난 뒤 첫 판정에서 풀린다. 판정이 사이클을 열면(Failed 로 남은 DUS 를
+// 지우고 다시 만든 DUS 의 self-heal 포함) 풀지 않는다. 그 cordon 은 새 사이클로 이어지고 그 사이클의 Uncordoning 이
+// 푼다. Failed 는 광고 0 을 확인한 뒤에만 푼다(handleFailed). 판정이 오류로 끝나면 풀지 않고 다음 판정에 맡긴다.
+func (m *UpgradeStateMachine) releaseClosedStateCordon(ctx context.Context, state *v1alpha1.DriverUpgradeState,
+	before string, errp *error) {
+	closed := func(st string) bool { return v1alpha1.UpgradeCycleClosed(st) && st != v1alpha1.UpgradeStateFailed }
+	if *errp != nil || !closed(before) || !closed(state.Status.State) {
+		return
+	}
+	if err := m.releaseOwnCordon(ctx, state); err != nil {
+		*errp = fmt.Errorf("사이클 밖 상태의 자기 cordon 해제 실패: %w", err)
+	}
+}
+
+// releaseOwnCordon 은 이 DUS 가 건 cordon 이 노드에 남아 있으면 푼다(releaseClosedStateCordon 과 handleFailed 복구
+// 탈출이 부른다). 소유 표식이 없거나 남의 이름이면 노드 조회만 하고 그 cordon 은 남겨 둔다.
+// 노드가 없으면 할 일이 없다.
+// 같은 노드의 다른 DUS 가 슬롯을 쥔 사이클 중이면 그 사이클도 이 cordon 과 라벨에 기대고 있다(그 DUS 의 cordonNode 는
+// 이미 unschedulable 인 노드에 표식을 남기지 않는다). 그때는 표식을 남긴 채 미루고, 판정 전후가 모두 사이클을 닫은 상태인
+// 다음 판정이 판정 뒤에 푼다. 그 사이 이 DUS 가 사이클을 열면 그 사이클의 Uncordoning 이 푼다.
 func (m *UpgradeStateMachine) releaseOwnCordon(ctx context.Context, state *v1alpha1.DriverUpgradeState) error {
 	var node corev1.Node
 	if err := m.Get(ctx, types.NamespacedName{Name: state.Spec.NodeName}, &node); err != nil {
@@ -2054,9 +2086,41 @@ func (m *UpgradeStateMachine) releaseOwnCordon(ctx context.Context, state *v1alp
 		return fmt.Errorf("stale cordon claim 정리 실패: %w", err)
 	}
 	if node.Spec.Unschedulable && node.Annotations[cordonOwnerAnnotationKey] == state.Name {
+		if busy, err := m.otherUpgradeActiveOnNode(ctx, state); err != nil || busy {
+			return err
+		}
 		return m.uncordonNode(ctx, state.Spec.NodeName, state)
 	}
 	return nil
+}
+
+// OtherCycleOnNode 는 같은 노드의 다른 DUS 가 사이클 중(UpgradeCycleClosed 가 아님)인지다. 컨트롤러의 라벨
+// 정리(defer)가 쓴다. 슬롯을 기다리는 UpgradeRequired 도 사이클 중으로 본다.
+func (m *UpgradeStateMachine) OtherCycleOnNode(ctx context.Context, state *v1alpha1.DriverUpgradeState) (bool, error) {
+	return m.otherDUSOnNode(ctx, state, func(s string) bool { return !v1alpha1.UpgradeCycleClosed(s) })
+}
+
+// otherUpgradeActiveOnNode 는 같은 노드의 다른 DUS 가 슬롯을 쥔 상태(isActiveState: PreFlight~Rollback)인지다.
+// 자기 cordon 해제를 미루는 판정(releaseOwnCordon, handleFailed 조건 d)이 쓴다. 슬롯을 기다리는 UpgradeRequired 는
+// 아직 cordon·라벨을 걸기 전이라 이 cordon 에 기대지 않는다. 그때 미루면 슬롯이 날 때까지 노드가 배치 불가로 남는다.
+func (m *UpgradeStateMachine) otherUpgradeActiveOnNode(ctx context.Context, state *v1alpha1.DriverUpgradeState) (bool, error) {
+	return m.otherDUSOnNode(ctx, state, isActiveState)
+}
+
+// otherDUSOnNode 는 같은 노드의 다른 DUS 중 상태가 match 를 만족하는 것이 있는지다. 자기 자신은 캐시 사본이
+// 이번 pass 의 전이보다 늦을 수 있어 이름으로 뺀다.
+func (m *UpgradeStateMachine) otherDUSOnNode(ctx context.Context, state *v1alpha1.DriverUpgradeState,
+	match func(string) bool) (bool, error) {
+	var list v1alpha1.DriverUpgradeStateList
+	if err := m.List(ctx, &list); err != nil {
+		return false, err
+	}
+	for _, d := range list.Items {
+		if d.Name != state.Name && d.Spec.NodeName == state.Spec.NodeName && match(d.Status.State) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // reapStaleCordonClaim 은 우리가 노드의 unschedulable==false 를 관측했는데 우리 소유 annotation
