@@ -4,7 +4,7 @@
 //       진입하는 대체 경로. "DS 이미지 patch + pod 삭제" 를 "install Job 생성/재생성" 으로,
 //       "DS pod Ready 관찰" 을 "Job 성공 종료 + NDR 일치" 로 재정의한다.
 //       install Job 의 신원은 이미지 + DRIVER_VERSION 두 값이다(jobTargetsInstall).
-// 생성일: 2026-07-16 | 수정일: 2026-12-01
+// 생성일: 2026-07-16 | 수정일: 2026-12-02
 // ============================================================
 
 package upgrade
@@ -275,8 +275,8 @@ func (m *UpgradeStateMachine) handleValidatingJob(
 	return m.transitionTo(state, v1alpha1.UpgradeStateUncordoning, "검증 성공(job)", 0)
 }
 
-// handleUnfinishedInstallJob 은 끝나지 않은 install Job 을 본다. 설치기가 계약 종료 코드(contractExitCause: 저장소에
-// 요청 버전 없음)로 끝냈거나 설치 이미지를 installPullGrace 넘게 받지 못하면 OnFailure 재시작·Job 시한을 기다리지 않고
+// handleUnfinishedInstallJob 은 끝나지 않은 install Job 을 본다. 설치기가 계약 종료 코드(contractExitCause: hold 충돌,
+// 저장소에 요청 버전 없음)로 끝냈거나 설치 이미지를 installPullGrace 넘게 받지 못하면 OnFailure 재시작·Job 시한을 기다리지 않고
 // Job 을 지운 뒤 실패로 마무리한다 — 기다려도 같은 결과다. rollback Job 이 이미지를 받지 못하면 다시 롤백하지 않고
 // Failed 다. 그 밖에는 완료를 기다린다.
 func (m *UpgradeStateMachine) handleUnfinishedInstallJob(
@@ -352,18 +352,27 @@ func (m *UpgradeStateMachine) installImageNotPulled(ctx context.Context, job *ba
 }
 
 // contractExitCause 는 install 컨테이너가 설치기 계약 종료 코드로 끝났을 때의 원인 문구(종료 메시지, 비면 그 코드의 기본
-// 사유)이고, 종료 기록이 없거나 계약 밖이면 빈 값이다. 4(저장소에 요청 버전 없음)는 NVIDIA·Furiosa apt 설치기만의
-// 계약이다 — 그 밖의 설치기(ngc, Tenstorrent 의 script 등)는 같은 코드를 다른 뜻으로 낼 수 있다.
+// 사유)이고, 종료 기록이 없거나 계약 밖이면 빈 값이다. 3(hold 충돌)은 NVIDIA apt 설치기, 4(저장소에 요청 버전 없음)는
+// NVIDIA·Furiosa apt 설치기만의 계약이다 — 그 밖의 설치기(ngc, Tenstorrent 의 script 등)는 같은 코드를 다른 뜻으로 낼 수
+// 있다. 이 라인에는 설치 전 점검 Job 이 없어 hold 충돌은 cordon·drain 뒤 install Job 에서 드러난다.
 func contractExitCause(policy *v1alpha1.DriverInstallPolicy, term containerTermination) string {
-	if !term.found || term.exitCode != driverjob.ExitCodeVersionUnavailable ||
-		policy.Spec.Driver.Installer != v1alpha1.DriverInstallerAPT ||
-		(!strings.EqualFold(policy.Spec.Vendor, "nvidia") && !strings.EqualFold(policy.Spec.Vendor, "furiosa")) {
+	if !term.found || policy.Spec.Driver.Installer != v1alpha1.DriverInstallerAPT {
+		return ""
+	}
+	nvidia := strings.EqualFold(policy.Spec.Vendor, "nvidia")
+	cause := ""
+	switch {
+	case term.exitCode == driverjob.ExitCodeHostPackageConflict && nvidia:
+		cause = holdConflictDefaultCause
+	case term.exitCode == driverjob.ExitCodeVersionUnavailable && (nvidia || strings.EqualFold(policy.Spec.Vendor, "furiosa")):
+		cause = versionUnavailableDefaultCause
+	default:
 		return ""
 	}
 	if term.message != "" {
 		return term.message
 	}
-	return versionUnavailableDefaultCause
+	return cause
 }
 
 // containerTermination 은 Job 파드 컨테이너가 남긴 마지막 종료 기록이다.
@@ -404,6 +413,8 @@ func (m *UpgradeStateMachine) jobTermination(
 }
 
 const (
+	// holdConflictDefaultCause 는 종료 코드 3(hold 충돌)인데 종료 메시지가 비었을 때의 원인 문구다.
+	holdConflictDefaultCause = "hold 된 호스트 패키지가 드라이버 설치를 막는다(종료 메시지 없음)"
 	// versionUnavailableDefaultCause 는 종료 코드 4(저장소에 요청 버전 없음)인데 종료 메시지가 비었을 때의 원인 문구다.
 	versionUnavailableDefaultCause = "설치기 저장소에 요청한 드라이버 버전이 없다(종료 메시지 없음)"
 	// installJobRecheckDelay 는 install Job 을 지운 뒤 다시 보기까지의 간격이다.

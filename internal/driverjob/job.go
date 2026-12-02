@@ -3,7 +3,7 @@
 // 상세: 상시 privileged driver DaemonSet 대신 "순간 install Job" 을 렌더한다. DS pod spec 을
 // 재사용하되 Job 전용으로 변형한다(세부는 renderJob 주석). node-agent 가 그대로 흡수할 수
 // 있도록 controller 에 의존하지 않는 독립 패키지로 둔다.
-// 생성일: 2026-07-16 | 수정일: 2026-11-30
+// 생성일: 2026-07-16 | 수정일: 2026-12-02
 // ============================================================
 
 // Package driverjob renders the one-shot driver install Job used by
@@ -38,6 +38,10 @@ const (
 
 // InstallContainerName 은 install·rollback Job 의 컨테이너 이름이다(상태 기계가 파드 상태를 찾는 키).
 const InstallContainerName = "driver-install"
+
+// ExitCodeHostPackageConflict 는 hold 된 호스트 패키지가 드라이버 설치를 막을 때 설치기가 내는 종료
+// 코드다. images 저장소 driver-installer/nvidia/entrypoint.sh 의 EXIT_HOLD_CONFLICT 와 같아야 한다.
+const ExitCodeHostPackageConflict int32 = 3
 
 // ExitCodeVersionUnavailable 은 apt update 가 성공한 뒤에도 저장소에 요청한 드라이버 버전이 없을 때 설치기가 내는 종료
 // 코드다. images 저장소 driver-installer/nvidia·furiosa 설치기의 EXIT_VERSION_UNAVAILABLE 과 같아야 한다.

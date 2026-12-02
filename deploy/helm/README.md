@@ -370,6 +370,11 @@ helm install kcloud-operator oci://<reg>/charts/kcloud-operator --version <v> \
   (`kcloud/furiosa-device-plugin-mi`)로 함께 바꿔야 한다. 공개 이미지는 `--policy` 를 거부해 CrashLoop.
 - **driver DS 수명주기**(v0.5.22+): driver DaemonSet 은 DriverInstallPolicy 에 ownerReference 가 걸려
   DIP 삭제 시 K8s GC 가 cascade 삭제.
+- **NVIDIA hold 충돌**: 노드 이미지가 `apt-mark hold` 로 묶은 패키지가 드라이버 설치를 막으면 설치기
+  `nvidia-driver-ds:v9` 이상은 종료 코드 3 으로 끝나고 막은 패키지를 종료 메시지에 남긴다. 이 차트의 operator 는
+  NVIDIA apt 정책의 install Job 이 이 코드로 끝나면 재시도하지 않고 Job 을 지운 뒤, 이전 버전이 있고
+  `rollbackOnFailure` 면 롤백하고 아니면 `Failed` 로 끝내며 사유에 그 메시지를 남긴다. 차트 0.8.4 이상과 달리 설치
+  전 점검 Job 이 없어 이 충돌은 노드를 cordon·drain 한 뒤 install Job 에서 드러난다. operator 는 hold 를 바꾸지 않는다.
 - **MIG 적용 전 호스트 프로세스 확인**: operator 는 MIG GPU instance(GI)를 만들기 전에 그 GPU 의 장치 파일
   (`/dev/nvidia<minor>`)을 연 호스트 프로세스를 찾는다. 파드 안 프로세스와 `nvidia-persistenced` 는 제외한다.
   남은 프로세스가 있으면 GI 를 만들지 않고 `Applied` 조건을 `HostGPUInUse` 로 두며, 프로세스 이름·PID 를 조건

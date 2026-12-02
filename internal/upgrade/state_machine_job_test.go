@@ -4,8 +4,8 @@
 //       handleValidatingJob(Job Complete+NDR→Uncordoning / 미완료→requeue /
 //       실패→Rollback), handleRollbackJob(재-Job / 이전버전 부재→Failed),
 //       daemonset 무영향(isJobMode), 지난 사이클이 남긴 완료 Job 의 재사용 금지 검증,
-//       install 컨테이너 종료 기록 선택(최근 기록·같은 이름 Job 의 옛 파드 제외).
-// 생성일: 2026-07-16 | 수정일: 2026-12-01
+//       install 컨테이너 종료 기록 선택(최근 기록·같은 이름 Job 의 옛 파드 제외), 설치기 계약 종료 코드(3·4).
+// 생성일: 2026-07-16 | 수정일: 2026-12-02
 // ============================================================
 
 package upgrade
@@ -1247,6 +1247,40 @@ func TestHandleValidatingJob_VersionUnavailableExit(t *testing.T) {
 		job := driverjob.RenderInstallJob(dip, jNode, imgNew, verNew)
 		pod := makeJobPod(job.Name, driverjob.InstallContainerName, driverjob.ExitCodeVersionUnavailable, "Error",
 			c.message, c.lastState)
+		sm := newUpgradeSMWithRecorder(dus, dip, job, pod)
+
+		if _, _, err := sm.handleValidatingJob(context.Background(), dus, dip); err != nil {
+			t.Fatalf("%s: handleValidatingJob: %v", c.name, err)
+		}
+		gone := apierrors.IsNotFound(sm.Get(context.Background(), client.ObjectKeyFromObject(job), &batchv1.Job{}))
+		if dus.Status.State != c.wantState || !strings.Contains(dus.Status.Message, c.wantCause) ||
+			gone != (c.wantState == v1alpha1.UpgradeStateFailed) {
+			t.Errorf("%s: state=%s message=%q gone=%v, want %s·%q", c.name, dus.Status.State, dus.Status.Message,
+				gone, c.wantState, c.wantCause)
+		}
+	}
+}
+
+// 종료 코드 3(hold 된 호스트 패키지가 설치를 막음)은 NVIDIA apt 설치기의 계약이다 — 재시작해도 같은 결과라 Job 을 지운 뒤
+// 실패로 가고, 종료 메시지가 비면 기본 사유를 쓴다. 다른 벤더·설치기의 3 은 일반 실패처럼 재시작을 기다린다.
+func TestHandleValidatingJob_HoldConflictExit(t *testing.T) {
+	const msg = "hold 된 호스트 패키지가 설치를 막는다: libx11-6"
+	for _, c := range []struct {
+		name, vendor, installer, message, wantState, wantCause string
+	}{
+		{"nvidia apt", "nvidia", v1alpha1.DriverInstallerAPT, msg, v1alpha1.UpgradeStateFailed, msg},
+		{"종료 메시지 없음", "nvidia", v1alpha1.DriverInstallerAPT, "", v1alpha1.UpgradeStateFailed,
+			holdConflictDefaultCause},
+		{"계약 밖 벤더(furiosa apt)", "furiosa", v1alpha1.DriverInstallerAPT, msg, v1alpha1.UpgradeStateValidating, ""},
+		{"계약 밖 설치기(ngc)", "nvidia", v1alpha1.DriverInstallerNGC, msg, v1alpha1.UpgradeStateValidating, ""},
+	} {
+		dip := makeAptJobDIP(verNew)
+		dip.Spec.Vendor, dip.Spec.Driver.Installer = c.vendor, c.installer
+		dus := makeJobDUS(v1alpha1.UpgradeStateValidating, "", verNew)
+		dus.Spec.Vendor = c.vendor
+		job := driverjob.RenderInstallJob(dip, jNode, imgNew, verNew)
+		pod := makeJobPod(job.Name, driverjob.InstallContainerName, driverjob.ExitCodeHostPackageConflict, "Error",
+			c.message, true)
 		sm := newUpgradeSMWithRecorder(dus, dip, job, pod)
 
 		if _, _, err := sm.handleValidatingJob(context.Background(), dus, dip); err != nil {
