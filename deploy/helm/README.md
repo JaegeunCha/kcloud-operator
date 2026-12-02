@@ -8,7 +8,8 @@ NVIDIA GPU + Furiosa(Warboy/RNGD) + Tenstorrent Blackhole + Rebellions ATOM+ 를
 클러스터의 설치를 거절한다. Kubernetes 1.26~1.30 은 차트 0.6.x 가 담당한다 — 그 차트와
 프리셋 `values-k8s1.28.yaml` 은 `release/k8s-1.28` 브랜치에 있고 이 디렉터리에는 없다.
 두 라인의 프리셋을 한 차트에 함께 두면 선언한 `kubeVersion` 과 실재가 어긋나고, 그 조합으로
-설치하면 1.26~1.30 라인 operator 가 1.31+ CRD 를 덮어쓴다.
+설치하면 1.26~1.30 라인 operator 가 1.31+ CRD 를 덮어쓴다. Kubernetes 버전별 시험 결과는 저장소 README 의
+"Kubernetes 버전별 확인" 표에 있고, Kubernetes 1.31·1.32·1.33 클러스터에 차트 0.8.x 를 쓸 때는 0.8.5 이상을 쓴다.
 
 프리셋을 raw URL 로 줄 때 브랜치 주소는 최신 내용을 확인하는 용도다. Magnum 같은 운영
 자동화는 `deploy/integration/release.yaml` 의 커밋 SHA 로 고정된 `valuesURL` 을 쓴다.

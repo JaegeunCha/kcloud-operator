@@ -10,7 +10,7 @@ kcloud:  # global.registry 로 조립. 기본 ghcr.io/openkcloud
   - image: kcloud-operator
     tag: v0.8.5
     digest: ""  # 발행 뒤 갱신
-    condition: 항상. pre-delete hook Job 도 이 이미지. K8s 1.26~1.30 프로파일은 v0.6.3-k8s1.28 이고 그 라인의 이미지 목록은 release/k8s-1.28 브랜치의 같은 파일에 있다
+    condition: 항상. pre-delete hook Job 도 이 이미지. K8s 1.26~1.30 프로파일은 v0.6.4-k8s1.28 이고 그 라인의 이미지 목록은 release/k8s-1.28 브랜치의 같은 파일에 있다
   - image: kcloud-node-manager
     tag: "0.6.22"
     digest: ""  # 발행 뒤 갱신

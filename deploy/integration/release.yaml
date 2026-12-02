@@ -29,11 +29,11 @@ kubernetesProfiles:
     valuesBrowseURL: https://raw.githubusercontent.com/openkcloud/kcloud-operator/main/deploy/helm/values-k8s1.34.yaml
     operatorTag: v0.8.5
   - range: "1.26-1.30"
-    chartVersion: "0.6.3"   # DRA 를 뺀 라인
+    chartVersion: "0.6.4"   # DRA 를 뺀 라인. valuesURL 은 아직 0.6.3 프리셋 커밋이다 — 0.6.4 프리셋 공개 뒤 재고정
     valuesFile: values-k8s1.28.yaml
     valuesURL: https://raw.githubusercontent.com/openkcloud/kcloud-operator/5fe5394a11f5889b9fed0d53a4f8df3f261436f5/deploy/helm/values-k8s1.28.yaml
     valuesBrowseURL: https://raw.githubusercontent.com/openkcloud/kcloud-operator/release/k8s-1.28/deploy/helm/values-k8s1.28.yaml
-    operatorTag: v0.6.3-k8s1.28
+    operatorTag: v0.6.4-k8s1.28
 inputs:
   # Magnum label 은 하나다. 벤더는 operator 가 노드 장치를 감지해 자동 배치한다.
   - name: kcloud_operator_enabled

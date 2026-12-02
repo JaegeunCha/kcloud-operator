@@ -24,7 +24,7 @@ helm upgrade --install kcloud-operator oci://ghcr.io/openkcloud/charts/kcloud-op
 
 # Kubernetes 1.26~1.30
 helm upgrade --install kcloud-operator oci://ghcr.io/openkcloud/charts/kcloud-operator \
-  --version 0.6.3 -n kcloud --create-namespace \
+  --version 0.6.4 -n kcloud --create-namespace \
   -f https://raw.githubusercontent.com/openkcloud/kcloud-operator/release/k8s-1.28/deploy/helm/values-k8s1.28.yaml
 ```
 
@@ -51,11 +51,25 @@ helm uninstall kcloud-operator -n kcloud         # 가속기를 쓰는 Pod 가 �
 | Kubernetes | 브랜치 | 현재 세트 | git 태그 |
 |---|---|---|---|
 | 1.31~1.34 | `main` | 차트 `0.8.5`, 이미지 `v0.8.5` | `kcloud-operator/v0.8.5` |
-| 1.26~1.30 | `release/k8s-1.28` | 차트 `0.6.3`, 이미지 `v0.6.3-k8s1.28` | `kcloud-operator/v0.6.3-k8s1.28` |
+| 1.26~1.30 | `release/k8s-1.28` | 차트 `0.6.4`, 이미지 `v0.6.4-k8s1.28` | `kcloud-operator/v0.6.4-k8s1.28` |
 
 [GitHub Releases](https://github.com/openkcloud/kcloud-operator/releases) 는 1.31~1.34 라인 번호로 만들고, 같은 날 발행한 1.26~1.30 라인 세트는 같은 Release 본문에 함께 적습니다. v0.1.0·v0.1.5 Release 는 openKcloud 통합 릴리스 번호를 따랐고, v0.1.5 는 차트 `npu-operator` 0.5.16 에 해당합니다.
 
 operator 가 배포하는 부속 이미지의 태그 묶음은 [kcloud-operator-images Releases](https://github.com/openkcloud/kcloud-operator-images/releases) 에, 여러 저장소를 묶은 openKcloud 통합 릴리스는 [openkcloud/openkcloud](https://github.com/openkcloud/openkcloud/releases) 에 있습니다.
+
+### Kubernetes 버전별 확인
+
+0.8.5 에 넣은 수정판 빌드(12월 1일까지의 변경)로 드라이버 설치·업그레이드 시험을 실행해 아래 Kubernetes 버전에서 통과했습니다. 12월 2일에 들어간 변경(MIG 점유 점검 등)은 이 시험에 포함하지 않았습니다. 1.35 는 시험하지 않았습니다.
+
+| Kubernetes | 시험한 장치 | 비고 |
+|---|---|---|
+| 1.31 | Furiosa Warboy | 0.8.4 는 이 버전에서 시작 약 2분 뒤 종료하기를 되풀이합니다 |
+| 1.32 | Furiosa Warboy, NVIDIA A2 | |
+| 1.33 | Furiosa Warboy, NVIDIA A2 | |
+| 1.34 | NVIDIA A30·A2, Furiosa Warboy | |
+| 1.36 | NVIDIA A2 | 지원 범위(1.31~1.34) 밖이라 `release.yaml` 프로파일에는 넣지 않았습니다 |
+
+0.8.4 는 `resource.k8s.io/v1` API 가 없는 클러스터(Kubernetes 1.34 미만)에서 그 API 를 기다리다 시작 약 2분 뒤 종료하기를 되풀이합니다(1.31 에서 확인). 1.34 미만 클러스터에는 0.8.5 이상을 씁니다.
 
 ---
 
@@ -76,7 +90,7 @@ NFD 설치 여부와도 무관합니다.
 
 ## 📋 Prerequisites
 
-- **Kubernetes**: `main` 브랜치 릴리스는 1.31~1.34, `release/k8s-1.28` 브랜치 릴리스는 1.26~1.30.
+- **Kubernetes**: `main` 브랜치 릴리스는 1.31~1.34(1.34 미만은 0.8.5 이상), `release/k8s-1.28` 브랜치 릴리스는 1.26~1.30. 버전별 시험 결과는 [Kubernetes 버전별 확인](#kubernetes-버전별-확인) 에 있습니다.
 - **Helm**: 3.8+
 - **Container runtime**: containerd. 사설 HTTP 레지스트리를 쓰면 노드에 insecure-registry 설정 필요
 - **Go**: 1.24.5+ (소스 빌드 시, `go.mod`)

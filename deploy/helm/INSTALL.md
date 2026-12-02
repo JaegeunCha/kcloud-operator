@@ -30,7 +30,9 @@ serverVersion:
 | Service K8s | 차트 | 프리셋 | 설치용 values 주소 |
 |---|---|---|---|
 | 1.31~1.34 | 0.8.5 | `values-k8s1.34.yaml` | `release.yaml` 의 `1.31-1.34` 프로필 `valuesURL` |
-| 1.26~1.30 | 0.6.3 | `values-k8s1.28.yaml` | `release.yaml` 의 `1.26-1.30` 프로필 `valuesURL` |
+| 1.26~1.30 | 0.6.4 | `values-k8s1.28.yaml` | `release.yaml` 의 `1.26-1.30` 프로필 `valuesURL` |
+
+Kubernetes 1.31·1.32·1.33 클러스터에 차트 0.8.x 를 쓸 때는 0.8.5 이상을 씁니다. 0.8.4 operator 는 `resource.k8s.io/v1` API 가 없는 클러스터에서 시작 약 2분 뒤 종료하기를 되풀이합니다. 버전별 시험 결과는 저장소 README 의 [Kubernetes 버전별 확인](../../README.md#kubernetes-버전별-확인) 표에 있습니다.
 
 브랜치 주소(`release.yaml` 의 `valuesBrowseURL`)는 최신 내용을 사람이 확인할 때만 씁니다. 브랜치는 새 커밋이 들어오면 같은 주소가 다른 내용을 돌려주므로 설치에는 쓰지 않습니다.
 
@@ -41,7 +43,7 @@ export CHART_VERSION=0.8.5
 export VALUES_URL='<release.yaml 1.31-1.34 프로필의 valuesURL>'
 ```
 
-1.26~1.30 클러스터라면 `CHART_VERSION=0.6.3` 과 `1.26-1.30` 프로필의 `valuesURL` 을 쓰고, 프리셋 파일 이름은 `values-k8s1.28.yaml` 입니다. 그 프리셋은 차트 `0.6.3` 을 담은 `release/k8s-1.28` 브랜치에 있고 이 라인(1.31~1.34) 차트의 소스 트리에는 없습니다 — 위 표의 values 주소는 그 브랜치 커밋을 가리키므로 설치 절차는 같습니다. 이 라인의 차트를 1.26~1.30 클러스터에 설치하려 하면 `kubeVersion` 선언 때문에 helm 이 거절합니다.
+1.26~1.30 클러스터라면 `CHART_VERSION=0.6.4` 와 `1.26-1.30` 프로필의 `valuesURL` 을 쓰고, 프리셋 파일 이름은 `values-k8s1.28.yaml` 입니다. 그 프리셋은 차트 `0.6.4` 를 담은 `release/k8s-1.28` 브랜치에 있고 이 라인(1.31~1.34) 차트의 소스 트리에는 없습니다 — 위 표의 values 주소는 그 브랜치 커밋을 가리키므로 설치 절차는 같습니다. 이 라인의 차트를 1.26~1.30 클러스터에 설치하려 하면 `kubeVersion` 선언 때문에 helm 이 거절합니다.
 
 ## 3. site-values.yaml 작성
 
