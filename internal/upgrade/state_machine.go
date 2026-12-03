@@ -181,6 +181,8 @@ func (m *UpgradeStateMachine) TransitionState(
 		logger.Info("UnverifiedVersion 터미널 상태 — DIP.spec.verifiedVersions 수정 뒤 DUS 삭제로 다시 판정 (수동 조치)",
 			"node", state.Spec.NodeName, "desiredVersion", state.Status.DesiredVersion)
 		return true, 60 * time.Second, nil
+	case v1alpha1.UpgradeStateHostAhead:
+		return m.handleHostAhead(ctx, state, policy)
 	case v1alpha1.UpgradeStateKernelNotAllowed, v1alpha1.UpgradeStatePassthroughReserved:
 		return m.handleStoppedBeforeCycle(ctx, state, policy)
 	default:
@@ -438,6 +440,90 @@ func (m *UpgradeStateMachine) handleStoppedBeforeCycle(
 	return true, 60 * time.Second, nil
 }
 
+// hostAheadMessage 는 HostAhead 종점의 사유 문구다(진입 이벤트와 종점의 message 가 같은 문구를 쓴다). versionSource=Host 인
+// 설치형 정책은 allowDowngrade 를 켜도 설치기가 호스트 버전을 채택해 설치를 건너뛰고 검증은 정책 버전을 기다리다 실패하므로
+// 정책 버전을 올리라는 안내만 적는다.
+func hostAheadMessage(host string, policy *v1alpha1.DriverInstallPolicy) string {
+	action := fmt.Sprintf("정책 버전을 %s 이상으로 올리거나 allowDowngrade=true 로 다운그레이드를 허용할 것", host)
+	if strings.EqualFold(policy.Spec.Driver.VersionSource, "Host") {
+		action = fmt.Sprintf("정책 버전을 %s 이상으로 올릴 것", host)
+	}
+	return fmt.Sprintf("호스트 드라이버 %s 가 정책 버전 %s 보다 높고 allowDowngrade=false 라 설치 Job·cordon 없이 멈춘다 — %s",
+		host, policy.Spec.Driver.Version, action)
+}
+
+// stopHostAhead 는 handleIdle 의 HostAhead 판정이다. 호스트가 정책보다 높고 다운그레이드가 막혀 있으면 경고 이벤트와
+// 함께 HostAhead 로 전이한다. 사이클을 열면 노드를 cordon·drain 한 뒤 설치기는 다운그레이드를 거부해 설치를 건너뛰고,
+// 검증은 정책 버전을 기다리다 시한을 넘겨 롤백한다. 전이했거나 판정이 오류면 handled 가 참이고 나머지 값을 그대로
+// handleIdle 이 돌려준다.
+func (m *UpgradeStateMachine) stopHostAhead(ctx context.Context, state *v1alpha1.DriverUpgradeState,
+	policy *v1alpha1.DriverInstallPolicy) (handled, requeue bool, after time.Duration, err error) {
+	host, ahead, err := m.hostDriverAhead(ctx, state, policy)
+	if err != nil || !ahead {
+		return err != nil, false, 0, err
+	}
+	msg := hostAheadMessage(host, policy)
+	m.Recorder.Eventf(state, corev1.EventTypeWarning, "HostDriverAhead", "%s", msg)
+	state.Status.DesiredVersion = policy.Spec.Driver.Version
+	requeue, after, err = m.transitionTo(state, v1alpha1.UpgradeStateHostAhead, msg, 0)
+	return true, requeue, after, err
+}
+
+// hostUnobservedMessage 는 HostAhead 에 머무는 동안 호스트 드라이버 관측이 빈(NDR 없음, 모듈 미로드) 때의 사유 문구다. 마지막
+// 관측 호스트 버전은 컨트롤러가 마지막으로 동기화한 status.currentVersion 이다.
+func hostUnobservedMessage(state *v1alpha1.DriverUpgradeState, policyVersion string) string {
+	last, floor := "기록 없음", "호스트 버전"
+	if v := state.Status.CurrentVersion; v != "" {
+		last, floor = v, v
+	}
+	return fmt.Sprintf("호스트 드라이버 버전이 관측되지 않는다(NDR 없음 또는 모듈 미로드, 마지막 관측 호스트 버전 %s). 정책 버전 %s 가 "+
+		"호스트보다 낮다고 판정한 채 설치 Job·cordon 없이 머문다 — 모듈을 적재하거나 정책 버전을 %s 이상으로 올릴 것. 호스트 "+
+		"드라이버를 지운 것이면 kubectl delete dus %s 로 다시 판정받을 것", last, policyVersion, floor, state.Name)
+}
+
+// handleHostAhead 는 HostAhead 종점이다. 호스트가 더는 정책보다 높지 않으면(정책 상향·allowDowngrade 켬·호스트 하향) Idle 로
+// 돌아가 다시 판정받는다. 머무는 동안 목표 버전과 사유를 지금 정책·호스트 값으로 맞춘다(컨트롤러는 Idle 에서만 맞춘다).
+// 호스트 관측이 비면(NDR 없음, 모듈 미로드) 정책이 마지막 판정 때(DesiredVersion)와 같거나 마지막으로 동기화한 호스트 버전
+// (currentVersion)보다 낮은 동안 머문다 — Idle 로 나가면 열리는 사이클을 설치기가 남은 패키지 버전으로 거부한다. 사이클 앞
+// 종점(beforeCycleStop: passthrough 예약, 허용 목록 밖 커널)이 서면 Idle 을 거쳐 그 종점으로 간다(vfio-pci 바인딩도 장치를
+// 모듈 미로드로 보고하게 한다).
+func (m *UpgradeStateMachine) handleHostAhead(
+	ctx context.Context,
+	state *v1alpha1.DriverUpgradeState,
+	policy *v1alpha1.DriverInstallPolicy,
+) (bool, time.Duration, error) {
+	host, ahead, err := m.hostDriverAhead(ctx, state, policy)
+	if err != nil {
+		return false, 0, err
+	}
+	desired := policy.Spec.Driver.Version
+	if ahead {
+		state.Status.DesiredVersion = desired
+		state.Status.Message = hostAheadMessage(host, policy)
+		return true, 60 * time.Second, nil
+	}
+	if hostAheadJudged(policy) &&
+		(desired == state.Status.DesiredVersion || hostVersionAhead(state.Status.CurrentVersion, desired)) {
+		loaded, err := m.loadedHostVersion(ctx, state)
+		if err != nil {
+			return false, 0, err
+		}
+		if loaded == "" {
+			stop, _, err := m.beforeCycleStop(ctx, state, policy)
+			if err != nil {
+				return false, 0, err
+			}
+			if stop == "" {
+				state.Status.DesiredVersion = desired
+				state.Status.Message = hostUnobservedMessage(state, desired)
+				return true, 60 * time.Second, nil
+			}
+		}
+	}
+	return m.transitionTo(state, v1alpha1.UpgradeStateIdle,
+		"호스트 드라이버가 더는 정책보다 높지 않거나, 정책이 바뀌었거나, 사이클 앞 종점 사유가 있어 Idle 에서 다시 판정", 0)
+}
+
 // selfHealNeeded 는 Job 모드에서 버전과 무관하게 설치가 필요한지다 — 현재 버전이 없거나(첫 설치) NDR 이 이
 // 벤더·모델 장치를 driverLoaded=false 로 보고하면(모듈 언로드·crash) 참이다. handleIdle 의 self-heal 과
 // 종점 탈출 판정(cycleNeeded)이 같이 쓴다.
@@ -479,7 +565,7 @@ func (m *UpgradeStateMachine) cycleNeeded(ctx context.Context, state *v1alpha1.D
 // (loaded) 그 버전을 현재 버전으로 기록한다. 빈 현재 버전 때문에 정상 노드에서 복구 사이클(cordon·drain)이
 // 열리는 것을 막는 처리이고, 사이클을 열지 않는다는 보장은 아니다. 기록한 뒤에도 버전이 다르면 업그레이드
 // 게이트를, 일부 장치가 로드되지 않았으면 복구 판정을 기존대로 거친다. 돌려주는 값은 호출 뒤의
-// currentVersion 이다. 기록된 값이 있으면 덮어쓰지 않는다. Job 모드 블록에서만 호출한다(데몬셋·TrackOnly 뒤).
+// currentVersion 이다. 기록된 값이 있으면 덮어쓰지 않는다. Job 모드 블록에서만 호출한다(데몬셋·TrackOnly·HostAhead 판정 뒤).
 func (m *UpgradeStateMachine) adoptLoadedVersion(state *v1alpha1.DriverUpgradeState, loaded string) string {
 	if state.Status.CurrentVersion == "" && loaded != "" {
 		state.Status.CurrentVersion = loaded
@@ -511,6 +597,12 @@ func (m *UpgradeStateMachine) handleIdle(
 				"TrackOnly: 버전 관측 전용(설치 경로 없음)", 60*time.Second)
 		}
 		return true, 60 * time.Second, nil
+	}
+
+	// 호스트가 정책보다 높고 다운그레이드가 막혀 있으면 사이클을 열지 않는다(stopHostAhead). self-heal·verifiedVersions·
+	// autoUpgrade·사이클 앞 게이트(커널 허용 목록·passthrough 예약)보다 먼저 본다.
+	if handled, requeue, after, err := m.stopHostAhead(ctx, state, policy); handled {
+		return requeue, after, err
 	}
 
 	// Job 모드는 상주 DS 가 없어 driverLoaded=false(초기 미설치 / 재부팅·수동 rmmod

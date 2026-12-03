@@ -1,5 +1,5 @@
 // driverupgradestate_test.go: DriverUpgradeState CRD 필드 노출·사이클 종료 판정 시험
-// 생성일: 2026-10-14 | 수정일: 2026-12-01
+// 생성일: 2026-10-14 | 수정일: 2026-12-03
 
 package v1alpha1
 
@@ -22,7 +22,7 @@ func TestDriverUpgradeStateCRDHasRolledBackFields(t *testing.T) {
 }
 
 func TestUpgradeCycleClosed(t *testing.T) {
-	closed := []string{"", UpgradeStateIdle, UpgradeStateFailed, UpgradeStateUnverifiedVersion,
+	closed := []string{"", UpgradeStateIdle, UpgradeStateFailed, UpgradeStateUnverifiedVersion, UpgradeStateHostAhead,
 		UpgradeStateKernelNotAllowed, UpgradeStatePassthroughReserved}
 	open := []string{UpgradeStateRequired, UpgradeStatePreFlight, UpgradeStateCordoning, UpgradeStateDraining,
 		UpgradeStateUpgrading, UpgradeStateValidating, UpgradeStateRebootRequired, UpgradeStateRebooting,

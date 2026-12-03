@@ -334,8 +334,10 @@ func (r *DriverUpgradeReconciler) syncUpgradeState(ctx context.Context, nodeName
 	// currentVersion 동기화: Idle 상태에서 NDR이 갱신되었지만 버전이 일치하는 경우
 	// (desiredVersion == device.DriverVersion 이나 existing.Status.CurrentVersion이 stale).
 	// 사이클 앞 종점(KernelNotAllowed·PassthroughReserved)도 동기화한다 — 사이클 밖에서 목표가 로드되면 상태 기계가
-	// 이 값으로 종점에서 Idle 로 돌아간다.
+	// 이 값으로 종점에서 Idle 로 돌아간다. HostAhead 는 탈출을 NDR 로 판정하지만 `kubectl get dus` 의 CURRENT 가
+	// 호스트 버전을 따라가도록 같이 동기화한다(사유 문구는 상태 기계가 다음 판정에서 되살린다).
 	if (existing.Status.State == v1alpha1.UpgradeStateIdle ||
+		existing.Status.State == v1alpha1.UpgradeStateHostAhead ||
 		existing.Status.State == v1alpha1.UpgradeStateKernelNotAllowed ||
 		existing.Status.State == v1alpha1.UpgradeStatePassthroughReserved) &&
 		device.DriverVersion != "" &&

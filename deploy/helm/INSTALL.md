@@ -1,4 +1,4 @@
-<!-- INSTALL.md: kcloud-operator Helm 설치와 확인 절차 | 생성일: 2026-09-14 | 수정일: 2026-12-02 -->
+<!-- INSTALL.md: kcloud-operator Helm 설치와 확인 절차 | 생성일: 2026-09-14 | 수정일: 2026-12-03 -->
 
 # kcloud-operator 설치 · 확인 절차
 
@@ -138,7 +138,7 @@ kubectl get driverupgradestate
 kubectl -n kcloud get jobs
 ```
 
-이름은 `<노드>-<벤더>` 형식이고 열은 NODE, VENDOR, STATE, CURRENT, DESIRED 입니다. 설치 Job 이 끝나면 상태가 `Idle` 로 돌아옵니다. 드라이버 설치 Job 도 `kcloud` 네임스페이스에 생깁니다. `Installing` 이 오래 유지되면 그 Job 의 로그를 확인합니다.
+이름은 `<노드>-<벤더>` 형식이고 열은 NODE, VENDOR, STATE, CURRENT, DESIRED 입니다. 설치 Job 이 끝나면 상태가 `Idle` 로 돌아옵니다. 드라이버 설치 Job 도 `kcloud` 네임스페이스에 생깁니다. `Installing` 이 오래 유지되면 그 Job 의 로그를 확인합니다. 노드에 정책 버전보다 높은 드라이버가 이미 로드돼 있고 정책의 `allowDowngrade` 가 `false` 면 설치 Job 과 cordon 없이 `HostAhead` 로 멈춥니다. 정책 버전을 호스트 버전 이상으로 올리거나 `allowDowngrade: true` 로 바꾸면 다시 판정합니다. 멈춘 뒤 호스트 드라이버 버전이 관측되지 않아도(모듈 미적재, `NodeDeviceReport` 없음) 정책 버전이 마지막으로 기록된 호스트 버전보다 낮으면 `HostAhead` 에 머무릅니다. 호스트 드라이버를 지운 경우에는 `kubectl delete dus <이름>` 으로 다시 판정받습니다. 관측이 비어 있던 `HostAhead` 노드가 `PassthroughReserved`·`KernelNotAllowed` 를 거쳐 `Idle` 로 돌아올 때 모듈이 아직 적재되지 않았으면 `HostAhead` 이력이 없어 자체 복구 사이클이 열리고, 노드가 cordon 된 뒤 설치기가 다운그레이드를 거부해 설치가 실패하며 롤백이 켜져 있으면 롤백합니다. 종점 사유를 풀기 전에 모듈을 먼저 적재하거나 정책 버전을 호스트 버전 이상으로 올리고, 이미 열린 경우에는 `kubectl delete dus <이름>` 으로 다시 판정받습니다. 정책이 그대로인 채 호스트 패키지 버전이 정책 이하로 바뀌면 `HostAhead` 에 머물고 사유 문구가 맞지 않을 수 있고(설치 Job·cordon 은 없습니다), 검증 목록 밖 정책의 `HostAhead` 노드가 vfio-pci 바인딩을 거치면 다시 판정하지 않는 `UnverifiedVersion` 에 남으므로 `verifiedVersions` 를 고친 뒤 DUS 를 삭제합니다.
 
 ## 10. 확인 5 — 노드 자원 광고
 

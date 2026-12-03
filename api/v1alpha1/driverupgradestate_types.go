@@ -1,6 +1,6 @@
 // driverupgradestate_types.go: DriverUpgradeState CRD 타입 정의
 // 상세: 노드별 드라이버 업그레이드 상태를 추적하는 클러스터 스코프 CRD
-// 생성일: 2026-04-13 | 수정일: 2026-12-01
+// 생성일: 2026-04-13 | 수정일: 2026-12-03
 
 package v1alpha1
 
@@ -9,12 +9,12 @@ import (
 )
 
 // UpgradeCycleClosed 는 업그레이드 사이클이 끝나 노드의 driver-upgrading 라벨을 쥐지 않는 상태인지다(Failed 는 cordon 을 남길 수 있다).
-// UnverifiedVersion·KernelNotAllowed·PassthroughReserved 는 사이클을 열지 않고 멈춘 보고 전용 종점이다.
+// UnverifiedVersion·HostAhead·KernelNotAllowed·PassthroughReserved 는 사이클을 열지 않고 멈춘 보고 전용 종점이다.
 // 사이클 라벨 정리(defer·stuck 스윕)가 이 술어 하나를 쓴다.
 func UpgradeCycleClosed(state string) bool {
 	switch state {
-	case "", UpgradeStateIdle, UpgradeStateFailed,
-		UpgradeStateUnverifiedVersion, UpgradeStateKernelNotAllowed, UpgradeStatePassthroughReserved:
+	case "", UpgradeStateIdle, UpgradeStateFailed, UpgradeStateUnverifiedVersion, UpgradeStateHostAhead,
+		UpgradeStateKernelNotAllowed, UpgradeStatePassthroughReserved:
 		return true
 	}
 	return false
@@ -39,6 +39,10 @@ const (
 	// driver version 이 지정된 경우 진입하는 terminal 상태입니다.
 	// 이 상태는 스스로 나오지 않습니다. DIP.spec.verifiedVersions 를 고친 뒤 DUS 를 삭제하면 컨트롤러가 다시 만들어 판정합니다.
 	UpgradeStateUnverifiedVersion = "UnverifiedVersion"
+	// UpgradeStateHostAhead 는 호스트에 로드된 드라이버가 정책 버전보다 높고 allowDowngrade 가 꺼져 있어 사이클을
+	// 열지 않은 보고 전용 종점이다. install Job·cordon·업그레이드 슬롯을 쓰지 않는다. 정책 버전을 호스트 버전 이상으로
+	// 올리거나 allowDowngrade 를 켜면, 또는 호스트 버전이 정책 이하로 내려가면 Idle 로 돌아가 다시 판정받는다.
+	UpgradeStateHostAhead = "HostAhead"
 	// UpgradeStateKernelNotAllowed 는 노드 커널(node.status.nodeInfo.kernelVersion)이 spec.kernelAllowlist 밖이라
 	// 사이클을 열지 않은 보고 전용 종점이다. install Job·cordon·업그레이드 슬롯을 쓰지 않는다. 허용된 커널로
 	// 부팅하거나 허용 목록을 고치면, 또는 목표 버전이 바뀌면 Idle 로 돌아가 다시 판정받는다.

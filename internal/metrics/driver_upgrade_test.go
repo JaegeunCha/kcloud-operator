@@ -1,7 +1,7 @@
 // ============================================================
 // driver_upgrade_test.go: 드라이버 업그레이드 상태 지표의 기록 동작 고정
 // 상세: CRD 상태 전량을 거치며 상태 게이지가 한 시점에 하나만 1인지 검증
-// 생성일: 2026-12-01 | 수정일: 2026-12-01
+// 생성일: 2026-12-01 | 수정일: 2026-12-03
 // ============================================================
 
 package metrics
@@ -28,6 +28,7 @@ var allUpgradeStates = []string{
 	v1alpha1.UpgradeStateRollback,
 	v1alpha1.UpgradeStateFailed,
 	v1alpha1.UpgradeStateUnverifiedVersion,
+	v1alpha1.UpgradeStateHostAhead,
 	v1alpha1.UpgradeStateKernelNotAllowed,
 	v1alpha1.UpgradeStatePassthroughReserved,
 	v1alpha1.UpgradeStateRebootRequired,

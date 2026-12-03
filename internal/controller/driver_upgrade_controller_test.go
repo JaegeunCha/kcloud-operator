@@ -2,7 +2,7 @@
 // driver_upgrade_controller_test.go: DriverUpgradeReconciler 단위 테스트
 // 상세: ensureUpgradeStates()의 currentVersion 동기화 및 findPolicy fallback 로직 검증
 //       fake client 기반 — envtest 불필요
-// 생성일: 2026-04-21 | 수정일: 2026-12-01
+// 생성일: 2026-04-21 | 수정일: 2026-12-03
 // ============================================================
 
 package controller
@@ -176,7 +176,7 @@ func TestEnsureUpgradeStates_CurrentVersionSyncFromNDR(t *testing.T) {
 
 // TestEnsureUpgradeStates_CurrentVersionSyncInKernelNotAllowed 는 사이클 앞 종점(KernelNotAllowed·PassthroughReserved)
 // 에서도 NDR 버전을 currentVersion 에 반영하는지 본다 — 사이클 밖에서 목표가 로드된 노드를 상태 기계가 이 값으로 Idle 에
-// 돌려보낸다. 반영하지 않으면 그 노드는 사유가 풀릴 때까지 종점에 남는다.
+// 돌려보낸다. 반영하지 않으면 그 노드는 사유가 풀릴 때까지 종점에 남는다. HostAhead 는 CURRENT 표시를 위해 같이 반영한다.
 func TestEnsureUpgradeStates_CurrentVersionSyncInKernelNotAllowed(t *testing.T) {
 	const (
 		nodeName = "worker-1"
@@ -185,7 +185,8 @@ func TestEnsureUpgradeStates_CurrentVersionSyncInKernelNotAllowed(t *testing.T) 
 		version  = "1.9.8-3"
 		dusName  = "worker-1-furiosa"
 	)
-	for _, st := range []string{v1alpha1.UpgradeStateKernelNotAllowed, v1alpha1.UpgradeStatePassthroughReserved} {
+	for _, st := range []string{v1alpha1.UpgradeStateHostAhead, v1alpha1.UpgradeStateKernelNotAllowed,
+		v1alpha1.UpgradeStatePassthroughReserved} {
 		t.Run(st, func(t *testing.T) {
 			dus := makeDUS(dusName, nodeName, vendor, model, st, "1.9.7-1", version)
 			r := newReconciler(workerNode(nodeName), makeNDR(nodeName, model, version), makeDIP("furiosa-warboy", model, version), dus)
@@ -724,12 +725,13 @@ func TestSweepStuckUpgradingLabels_RemovesFailedStuckLabel(t *testing.T) {
 	}
 }
 
-// 보고 전용 종점(UnverifiedVersion·KernelNotAllowed·PassthroughReserved)은 사이클을 열지 않고 멈춘 상태라 라벨을 쥐지
+// 보고 전용 종점(UnverifiedVersion·HostAhead·KernelNotAllowed·PassthroughReserved)은 사이클을 열지 않고 멈춘 상태라 라벨을 쥐지
 // 않는다. 라벨이 남아 있으면(다른 벤더 DUS 의 정리 실패 등) sweep 은 Idle 처럼 지우고, 이 DUS 의 reconcile 이 끝날
 // 때 defer 정리도 지운다 — 진행 중으로 보면 종점에 머무는 동안 라벨이 영구히 남는다.
 func TestUpgradingLabelCleanup_ReportOnlyStatesAreClosed(t *testing.T) {
 	for _, st := range []string{
 		v1alpha1.UpgradeStateUnverifiedVersion,
+		v1alpha1.UpgradeStateHostAhead,
 		v1alpha1.UpgradeStateKernelNotAllowed,
 		v1alpha1.UpgradeStatePassthroughReserved,
 	} {

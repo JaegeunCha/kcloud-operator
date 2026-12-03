@@ -1,4 +1,4 @@
-<!-- README.md: kcloud operator 저장소 안내 — 빠른 설치, 버전과 릴리스, 지원 가속기, 빌드, 배포, CRD 목록, 개발 진입점 | 생성일: 2025-07-04 | 수정일: 2026-12-02 -->
+<!-- README.md: kcloud operator 저장소 안내 — 빠른 설치, 버전과 릴리스, 지원 가속기, 빌드, 배포, CRD 목록, 개발 진입점 | 생성일: 2025-07-04 | 수정일: 2026-12-03 -->
 <!-- cdocs-profile: blog -->
 
 # kcloud operator
@@ -59,7 +59,7 @@ operator 가 배포하는 부속 이미지의 태그 묶음은 [kcloud-operator-
 
 ### Kubernetes 버전별 확인
 
-이 브랜치의 차트(0.6.x)는 Kubernetes 1.28 클러스터에서 시험했습니다. 0.6.2 는 설치를 확인했고, 0.6.3 은 NVIDIA A30 노드의 드라이버 설치·업그레이드 시험 5건 중 3건이 통과했습니다. 실패한 2건은 설치기 `nvidia-driver-ds:v1` 이 정책 버전이 아닌 같은 계열의 최신판을 설치한 것이 원인이고, 0.6.4 는 정책 버전을 고정해 설치하는 `v10` 을 기본 설치기로 씁니다. 호스트에 정책보다 높은 버전이 있을 때 노드를 비우기 전에 거부하는 판정은 이 라인에 없습니다. 0.6.4 는 아직 Kubernetes 1.28 클러스터에서 시험하지 않았습니다. 1.31~1.34 라인의 버전별 시험 결과는 `main` 브랜치 README 에 있습니다.
+이 브랜치의 차트(0.6.x)는 Kubernetes 1.28 클러스터에서 시험했습니다. 0.6.2 는 설치를 확인했고, 0.6.3 은 NVIDIA A30 노드의 드라이버 설치·업그레이드 시험 5건 중 3건이 통과했습니다. 실패한 2건은 설치기 `nvidia-driver-ds:v1` 이 정책 버전이 아닌 같은 계열의 최신판을 설치한 것이 원인이고, 0.6.4 는 정책 버전을 고정해 설치하는 `v10` 을 기본 설치기로 씁니다. 호스트에 정책보다 높은 드라이버가 로드돼 있고 `allowDowngrade` 가 꺼져 있으면 0.6.4 는 노드를 비우기 전에 `HostAhead` 로 멈춥니다. 0.6.4 는 NVIDIA A30 을 연결한 Kubernetes 1.28.15 클러스터에서 첫 설치와 `HostAhead` 멈춤·해제를 확인했고, 업그레이드 시험은 다시 하지 않았습니다. 1.31~1.34 라인의 버전별 시험 결과는 `main` 브랜치 README 에 있습니다.
 
 ---
 
@@ -350,7 +350,17 @@ spec:
 줍니다(의도한 경우 `--allow-unverified`). 노드 커널이 `kernelAllowlist` 밖이면 설치 Job·cordon 없이  
 `KernelNotAllowed` 로 멈추고, 커널이나 목록이 맞게 바뀌면 다시 판정합니다. 그 벤더 장치가 전부  
 vfio-pci 에 바인딩된(passthrough 예약) 노드는 드라이버를 설치하지 않고 `PassthroughReserved` 로  
-멈춥니다(`skipOnPassthrough: true`, 기본값).
+멈춥니다(`skipOnPassthrough: true`, 기본값). 노드에 정책 버전보다 높은 드라이버가 로드돼 있고  
+`allowDowngrade: false`(기본값)이면 설치 Job·cordon 없이 `HostAhead` 로 멈추고, 정책 버전을 호스트 버전  
+이상으로 올리거나 `allowDowngrade: true` 로 바꾸면 다시 판정합니다. 멈춘 뒤 호스트 드라이버 버전이 관측되지  
+않아도(모듈 미적재, `NodeDeviceReport` 없음) 정책 버전이 마지막으로 기록된 호스트 버전보다 낮으면 `HostAhead` 에  
+머무릅니다. 호스트 드라이버를 지운 경우에는 `kubectl delete dus <이름>` 으로 다시 판정받습니다.  
+관측이 비어 있던 `HostAhead` 노드가 `PassthroughReserved`·`KernelNotAllowed` 를 거쳐 `Idle` 로 돌아올 때 모듈이 아직  
+적재되지 않았으면 `HostAhead` 이력이 없어 자체 복구 사이클이 열리고, 노드가 cordon 된 뒤 설치기가 다운그레이드를  
+거부해 설치가 실패하며 롤백이 켜져 있으면 롤백합니다. 종점 사유를 풀기 전에 모듈을 먼저 적재하거나 정책 버전을 호스트 버전  
+이상으로 올리고, 이미 열린 경우에는 `kubectl delete dus <이름>` 으로 다시 판정받습니다. 정책이 그대로인 채 호스트 패키지 버전이  
+정책 이하로 바뀌면 `HostAhead` 에 머물고 사유 문구가 맞지 않을 수 있고(설치 Job·cordon 은 없습니다), 검증 목록 밖 정책의  
+`HostAhead` 노드가 vfio-pci 바인딩을 거치면 다시 판정하지 않는 `UnverifiedVersion` 에 남으므로 `verifiedVersions` 를 고친 뒤 DUS 를 삭제합니다.
 
 ---
 

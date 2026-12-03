@@ -4,7 +4,7 @@
 //       진입하는 대체 경로. "DS 이미지 patch + pod 삭제" 를 "install Job 생성/재생성" 으로,
 //       "DS pod Ready 관찰" 을 "Job 성공 종료 + NDR 일치" 로 재정의한다.
 //       install Job 의 신원은 이미지 + DRIVER_VERSION 두 값이다(jobTargetsInstall).
-// 생성일: 2026-07-16 | 수정일: 2026-12-02
+// 생성일: 2026-07-16 | 수정일: 2026-12-03
 // ============================================================
 
 package upgrade
@@ -20,6 +20,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	utilversion "k8s.io/apimachinery/pkg/util/version"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -88,6 +89,39 @@ func (m *UpgradeStateMachine) loadedHostVersion(ctx context.Context, state *v1al
 		}
 	}
 	return "", nil
+}
+
+// hostAheadJudged 는 정책이 HostAhead 판정 대상인지다 — 정책 버전이 있고 다운그레이드가 막혀 있다. 이 라인의 상태 기계는
+// versionSource=Host 로 목표를 바꾸지 않으므로 그 값과 무관하다. handleHostAhead 가 관측이 빈 동안 머물지 정할 때도 쓴다.
+func hostAheadJudged(policy *v1alpha1.DriverInstallPolicy) bool {
+	return !policy.Spec.Driver.AllowDowngrade && policy.Spec.Driver.Version != ""
+}
+
+// hostDriverAhead 는 로드된 호스트 드라이버가 정책 버전보다 높고 다운그레이드가 막혀 있는지다. 버전을 파싱할 수 없으면
+// (계열만 쓴 정책 등) 판정하지 않는다(종전 동작). 비교는 점으로 나뉜 숫자 기준이고 Debian revision 은 보지 않는다.
+// 설치기의 다운그레이드 가드는 dpkg --compare-versions 라 revision 만 높은 호스트(정책 1.9.9-2, 호스트 1.9.9-3)는
+// 여기서 멈추지 않고 사이클을 연다.
+func (m *UpgradeStateMachine) hostDriverAhead(ctx context.Context, state *v1alpha1.DriverUpgradeState,
+	policy *v1alpha1.DriverInstallPolicy) (string, bool, error) {
+	if !hostAheadJudged(policy) {
+		return "", false, nil
+	}
+	host, err := m.loadedHostVersion(ctx, state)
+	if err != nil || !hostVersionAhead(host, policy.Spec.Driver.Version) {
+		return "", false, err
+	}
+	return host, true, nil
+}
+
+// hostVersionAhead 는 호스트 버전 host 가 정책 버전 policyVersion 보다 높은지다(hostDriverAhead 의 비교). 어느 쪽이든 빈
+// 값이거나 파싱할 수 없으면 거짓이다.
+func hostVersionAhead(host, policyVersion string) bool {
+	want, err := utilversion.ParseGeneric(policyVersion)
+	if err != nil {
+		return false
+	}
+	got, err := utilversion.ParseGeneric(host)
+	return err == nil && got.GreaterThan(want)
 }
 
 // ─────────────────────────────────────────────
