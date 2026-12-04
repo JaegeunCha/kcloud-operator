@@ -3,17 +3,17 @@
 # 상세: 미러(air-gap)·감사용. condition 은 pull 조건,
 #       digest 는 ghcr.io/openkcloud 발행본 기준이다. `# 발행 뒤 갱신` 이 붙은 항목은 GHCR 에 아직 없는
 #       태그라 발행 전 빌드의 digest 를 적거나 비워 두고, 발행 뒤 hack/refresh-image-digests.sh 로 바꾼다.
-# 생성일: 2026-09-10 | 수정일: 2026-12-02
+# 생성일: 2026-09-10 | 수정일: 2026-12-04
 # ============================================================
 release: "0.8.5"
 kcloud:  # global.registry 로 조립. 기본 ghcr.io/openkcloud
   - image: kcloud-operator
     tag: v0.8.5
-    digest: ""  # 발행 뒤 갱신
+    digest: sha256:fe2a5286f6f422c86ceebad67ae2849094a71a4cc6034a7283a5091f9452e56c
     condition: 항상. pre-delete hook Job 도 이 이미지. K8s 1.26~1.30 프로파일은 v0.6.4-k8s1.28 이고 그 라인의 이미지 목록은 release/k8s-1.28 브랜치의 같은 파일에 있다
   - image: kcloud-node-manager
     tag: "0.6.22"
-    digest: ""  # 발행 뒤 갱신
+    digest: sha256:4d5806da1cfbf9af48c6ad94b776e1d7a39dda690fa94c16104772302ae8a0ec
     condition: 항상(전 노드 DaemonSet)
   - image: kcloud-host-exec
     tag: v0.1.0
@@ -21,15 +21,15 @@ kcloud:  # global.registry 로 조립. 기본 ghcr.io/openkcloud
     condition: NVIDIA 노드 MIG 관측 Job, 재부팅 Job
   - image: nvidia-driver-ds
     tag: v10
-    digest: ""  # 발행 뒤 갱신
+    digest: sha256:b35f65429376a177203951fabb58041fbd12fd75ff9d39e3bee9dde7c3cedbc2
     condition: NVIDIA 노드 드라이버 설치 Job
   - image: furiosa-driver-ds
     tag: v5
-    digest: ""  # 발행 뒤 갱신
+    digest: sha256:008b04e9534f7f99c3fbd9687bf987c902dcc88b65ca18b0f391dfad33d14437
     condition: Furiosa Warboy·RNGD 노드 드라이버 설치 Job
   - image: tenstorrent-driver-ds
     tag: 2.11.0-v2
-    digest: ""  # 발행 뒤 갱신
+    digest: sha256:fff6835d9e3c4943408a1788bbe0d5b9b820ddc45ccec6bda936dbb7361f7054
     condition: Tenstorrent 노드 드라이버 설치 Job
   - image: kcloud-tt-device-plugin
     tag: v0.1.0
